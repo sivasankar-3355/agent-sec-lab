@@ -144,14 +144,25 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
     }
     // The provider may be a separate process: never trust its JSON shape.
     const result = parseSandboxResult(await this.deps.sandbox.run(step));
-    if (
-      result.kind === "http_snapshot" &&
-      result.response.bodySizeBytes > step.request.maxResponseBytes
-    ) {
-      return {
-        kind: "invalid_response",
-        reason: "worker response exceeds the requested size limit",
-      };
+    if (result.kind === "http_snapshot") {
+      if (result.response.target !== step.target.canonical) {
+        return {
+          kind: "invalid_response",
+          reason: "worker response target does not match the dispatched target",
+        };
+      }
+      if (result.response.bodySizeBytes > step.request.maxResponseBytes) {
+        return {
+          kind: "invalid_response",
+          reason: "worker response exceeds the requested size limit",
+        };
+      }
+      if (result.response.durationMs > step.request.timeoutMs + 5_000) {
+        return {
+          kind: "invalid_response",
+          reason: "worker response duration exceeds the requested timeout",
+        };
+      }
     }
     return result;
   }

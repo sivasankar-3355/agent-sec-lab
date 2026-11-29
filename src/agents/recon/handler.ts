@@ -11,12 +11,40 @@ import {
   auditPromptAssembly,
 } from "../../security/prompt/index.js";
 import { withDeadline } from "../../core/resilience/abort.js";
+import type { SandboxFailure } from "../../security/protocols.js";
+import { redactSecrets } from "../../security/tools/output.js";
 import {
   HTTP_SNAPSHOT_MAX_RESPONSE_BYTES,
   HTTP_SNAPSHOT_MAX_TIMEOUT_MS,
 } from "../../security/sandbox/contracts.js";
 
 export const reconAcceptedKinds: readonly ["recon.run"] = ["recon.run"];
+
+/**
+ * Map an internal sandbox failure category to a fixed application error.
+ * Worker-supplied text is never included: only these code-owned messages reach
+ * the broker, the agent or a user.
+ */
+function sandboxFailureError(failure: SandboxFailure): AppError {
+  switch (failure.kind) {
+    case "policy_rejected":
+      return new PolicyViolationError("recon sandbox step was rejected by policy");
+    case "network_error":
+      return new AppError("sandbox_network_error", "recon sandbox could not reach the target", 502);
+    case "timeout":
+      return new AppError("sandbox_timeout", "recon sandbox step timed out", 504);
+    case "worker_error":
+      return new AppError("sandbox_worker_error", "recon sandbox worker failed", 502);
+    case "invalid_response":
+      return new AppError(
+        "sandbox_invalid_response",
+        "recon sandbox returned an invalid response",
+        502,
+      );
+    default:
+      return new AppError("sandbox_execution_failed", "recon sandbox step failed", 502);
+  }
+}
 
 function toolOutputText(output: unknown): string {
   if (typeof output === "string") return output;
@@ -77,9 +105,24 @@ export const reconSnapshotOperation: ToolOperation = async (ctx) => {
     constraints: { maxRedirects: 0, allowPrivate: target.allowPrivate, pinAddresses: true },
   });
   if (step.kind !== "http_snapshot") {
-    // Do not surface the worker's reason: it is untrusted diagnostics and may
-    // contain sensitive data. The broker audits only the failure.
-    throw new PolicyViolationError("recon sandbox step failed");
+    // The worker's reason is untrusted diagnostics and may contain sensitive
+    // data. Keep it in the internal audit log only; the thrown error uses a
+    // fixed safe code and message.
+    await ctx.audit.emit({
+      type: "sandbox.step_failed",
+      ts: new Date().toISOString(),
+      traceId: ctx.request.run.runId,
+      runId: ctx.request.run.runId,
+      taskId: ctx.request.actor.taskId,
+      ...(ctx.request.actor.userId !== "" ? { principal: ctx.request.actor.userId } : {}),
+      data: {
+        tool: reconSnapshotTool.name,
+        target: approvedTarget,
+        kind: step.kind,
+        reason: asDataText(redactSecrets(step.reason), 512),
+      },
+    });
+    throw sandboxFailureError(step);
   }
 
   // The target and the sandbox response are untrusted data. They are rendered

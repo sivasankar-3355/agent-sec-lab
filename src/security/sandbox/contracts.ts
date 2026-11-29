@@ -1,9 +1,11 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 import type {
   HttpSnapshotRequest,
   HttpSnapshotResponse,
   SandboxResult,
 } from "../protocols.js";
+import { isDisallowedIp } from "../tools/targets.js";
 
 /**
  * Runtime contracts for the sandbox boundary.
@@ -19,8 +21,12 @@ import type {
 export const HTTP_SNAPSHOT_OPERATION = "http.snapshot" as const;
 
 /** Hard ceilings; the per-step request is clamped below these values. */
-export const HTTP_SNAPSHOT_MAX_TIMEOUT_MS = 30_000;
+export const HTTP_SNAPSHOT_MAX_TIMEOUT_MS = 10_000;
 export const HTTP_SNAPSHOT_MAX_RESPONSE_BYTES = 256 * 1024;
+/** Request timeout plus bounded worker/container overhead. */
+export const HTTP_SNAPSHOT_MAX_DURATION_MS = 15_000;
+export const HTTP_SNAPSHOT_MAX_ADDRESSES = 16;
+export const HTTP_SNAPSHOT_MAX_HEADER_VALUE_CHARS = 1024;
 
 /**
  * Response headers the worker may return. Everything else (set-cookie,
@@ -35,20 +41,47 @@ export const HTTP_SNAPSHOT_HEADER_ALLOWLIST: readonly string[] = [
   "server",
 ];
 
-const targetSchema = z
+/** A pinned address must be an IP literal, never a hostname the worker re-resolves. */
+const ipAddressSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((value) => isIP(value) !== 0, {
+    message: "pinned address must be a valid IP literal",
+  });
+
+/**
+ * The trusted target envelope. `scheme` is optional for host-only targets; when
+ * present it may only be HTTP or HTTPS. Pinned addresses must be valid IP
+ * literals, and private/reserved addresses are rejected unless the trusted
+ * target policy explicitly allows them.
+ */
+export const resolvedTargetSchema = z
   .object({
     input: z.string().min(1).max(2048),
     canonical: z.string().min(1).max(2048),
     host: z.string().min(1).max(253),
     scheme: z.enum(["http", "https"]).optional(),
     port: z.number().int().min(1).max(65_535).optional(),
-    // At least one pinned address is required for the worker to connect to.
-    addresses: z.array(z.string().min(1).max(64)).min(1).max(16),
+    addresses: z.array(ipAddressSchema).min(1).max(HTTP_SNAPSHOT_MAX_ADDRESSES),
     allowPrivate: z.boolean(),
   })
-  .strict();
+  .strict()
+  .superRefine((target, ctx) => {
+    if (target.allowPrivate) return;
+    target.addresses.forEach((address, index) => {
+      if (isDisallowedIp(address)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["addresses", index],
+          message: "pinned address is not permitted when allowPrivate is false",
+        });
+      }
+    });
+  });
 
-const constraintsSchema = z
+/** Redirects are always off and addresses are always pinned. */
+export const sandboxConstraintsSchema = z
   .object({
     maxRedirects: z.literal(0),
     allowPrivate: z.boolean(),
@@ -64,13 +97,47 @@ export const httpSnapshotRequestSchema: z.ZodType<HttpSnapshotRequest> = z
   })
   .strict();
 
-const httpSnapshotResponseSchema: z.ZodType<HttpSnapshotResponse> = z
+/**
+ * Serialized execution step. `operation` is a literal, so a caller cannot
+ * select another operation, and the strict objects reject extra keys. The
+ * constraints must not contradict the trusted target's private-address policy.
+ */
+export const httpSnapshotStepSchema = z
+  .object({
+    operation: z.literal(HTTP_SNAPSHOT_OPERATION),
+    request: httpSnapshotRequestSchema,
+    target: resolvedTargetSchema,
+    constraints: sandboxConstraintsSchema,
+  })
+  .strict()
+  .superRefine((step, ctx) => {
+    if (step.constraints.allowPrivate !== step.target.allowPrivate) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["constraints", "allowPrivate"],
+        message: "sandbox constraints must match the target private-address policy",
+      });
+    }
+  });
+
+/** Closed union of supported sandbox operations (one today). */
+export const sandboxStepSchema = httpSnapshotStepSchema;
+
+/**
+ * A completed HTTP exchange. The body is never returned; only allowlisted
+ * headers and its size are exposed. `statusCode` is data, not an execution
+ * outcome: 4xx/5xx are successful snapshots.
+ */
+export const httpSnapshotResponseSchema: z.ZodType<HttpSnapshotResponse> = z
   .object({
     target: z.string().min(1).max(2048),
     statusCode: z.number().int().min(100).max(599),
-    headers: z.record(z.string().min(1).max(64), z.string().max(1024)),
+    headers: z.record(
+      z.string().min(1).max(64),
+      z.string().max(HTTP_SNAPSHOT_MAX_HEADER_VALUE_CHARS),
+    ),
     bodySizeBytes: z.number().int().nonnegative().max(HTTP_SNAPSHOT_MAX_RESPONSE_BYTES),
-    durationMs: z.number().int().nonnegative().max(HTTP_SNAPSHOT_MAX_TIMEOUT_MS * 2),
+    durationMs: z.number().int().nonnegative().max(HTTP_SNAPSHOT_MAX_DURATION_MS),
   })
   .strict()
   .superRefine((response, ctx) => {
@@ -84,19 +151,6 @@ const httpSnapshotResponseSchema: z.ZodType<HttpSnapshotResponse> = z
       }
     }
   });
-
-/**
- * Serialized execution step. `operation` is a literal, so a caller cannot
- * select another operation, and the strict objects reject extra keys.
- */
-export const sandboxStepSchema = z
-  .object({
-    operation: z.literal(HTTP_SNAPSHOT_OPERATION),
-    request: httpSnapshotRequestSchema,
-    target: targetSchema,
-    constraints: constraintsSchema,
-  })
-  .strict();
 
 const failureReason = z.string().min(1).max(512);
 
@@ -112,7 +166,8 @@ export const sandboxResultSchema: z.ZodType<SandboxResult> = z.discriminatedUnio
 /**
  * Validate an untrusted worker result. A payload that does not match the
  * contract is normalized to `invalid_response` instead of being trusted or
- * thrown, so the caller always receives a typed outcome.
+ * thrown, so the caller always receives a typed outcome. The fixed reason
+ * contains no worker-supplied text.
  */
 export function parseSandboxResult(value: unknown): SandboxResult {
   const parsed = sandboxResultSchema.safeParse(value);

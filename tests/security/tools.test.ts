@@ -49,13 +49,14 @@ function brokerFor(options: {
   audit?: TestAuditProvider;
   resolver?: TargetResolver;
   governor?: RunGovernor;
+  sandbox?: SandboxProvider;
 }): ToolBroker {
   const security = testSecurity(log, {
     ...(options.authz !== undefined ? { authz: options.authz } : {}),
     ...(options.audit !== undefined ? { audit: options.audit } : {}),
     policy: new TestPolicyProvider(),
     network: new TestNetworkProvider(),
-    sandbox: new TestSandboxProvider(),
+    sandbox: options.sandbox ?? new TestSandboxProvider(),
     model: new TestModelProvider(),
     crypto: new TestCryptoProvider(),
   });
@@ -767,6 +768,64 @@ describe("Phase-5 tool registry and broker", () => {
       }),
     );
     expect(oversized).toMatchObject({ kind: "invalid_response" });
+
+    // A worker cannot report a response for a different target.
+    const wrongTarget = await executorFor({
+      async run() {
+        return {
+          kind: "http_snapshot",
+          response: {
+            target: "other.test",
+            statusCode: 200,
+            headers: {},
+            bodySizeBytes: 0,
+            durationMs: 1,
+          },
+        };
+      },
+    }).runStep(testSnapshotStep());
+    expect(wrongTarget).toMatchObject({ kind: "invalid_response" });
+  });
+
+  it("maps sandbox failures to safe codes and logs worker detail internally", async () => {
+    const repos = new FakeRepositories();
+    const run = await seedRun(repos);
+    const audit = new TestAuditProvider();
+    const request = { name: "recon.snapshot", args: { target: "host-1" } };
+
+    const networkBroker = brokerFor({
+      repos,
+      audit,
+      sandbox: {
+        async run() {
+          return { kind: "network_error", reason: "connect ECONNREFUSED 10.0.0.1 secret" };
+        },
+      },
+    });
+
+    const networkError = await networkBroker
+      .execute(actorFor("recon", run), request)
+      .catch((err: unknown) => err);
+    expect(networkError).toMatchObject({ status: 502, code: "sandbox_network_error" });
+    expect((networkError as Error).message).not.toContain("ECONNREFUSED");
+
+    // The detail stays in the internal audit log; it never reaches the caller.
+    const logged = audit.events.find((event) => event.type === "sandbox.step_failed");
+    expect(logged?.data).toMatchObject({ kind: "network_error" });
+    expect(String(logged?.data?.reason)).toContain("ECONNREFUSED");
+
+    const policyBroker = brokerFor({
+      repos,
+      sandbox: {
+        async run() {
+          return { kind: "policy_rejected", reason: "blocked by worker policy" };
+        },
+      },
+    });
+    await expect(policyBroker.execute(actorFor("recon", run), request)).rejects.toMatchObject({
+      status: 403,
+      code: "policy_violation",
+    });
   });
 
   it("refuses to seal a catalog that is missing an operation", () => {

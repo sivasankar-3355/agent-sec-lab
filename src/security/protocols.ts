@@ -118,6 +118,10 @@ export type SandboxResult =
   | { kind: "worker_error"; reason: string }
   | { kind: "invalid_response"; reason: string };
 
+/** Non-success sandbox outcomes. */
+export type SandboxFailureKind = Exclude<SandboxResult["kind"], "http_snapshot">;
+export type SandboxFailure = Extract<SandboxResult, { kind: SandboxFailureKind }>;
+
 export interface Violation {
   rule: string;
   reason: string;
