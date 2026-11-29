@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
 import type { Logger } from "pino";
@@ -9,9 +10,14 @@ import {
   ACTIONS_BY_AUDIENCE,
   ALLOWED_CHILD_AUDIENCES,
   INTERNAL_EXCHANGE_SCOPE,
-  INTERNAL_ISSUE_SCOPE,
   INTERNAL_MINT_SCOPE,
   RUN_ACTIONS,
+  STS_WORKLOAD_AUDIENCE,
+  WORKLOAD_AUDIENCES,
+  WORKLOAD_BOOTSTRAP_SECRETS,
+  WORKLOAD_IDS,
+  WORKLOAD_SCOPES,
+  type WorkloadId,
 } from "../security/audience.js";
 
 export interface STSDeps {
@@ -39,10 +45,14 @@ const mintSchema = z
   })
   .strict();
 
+/**
+ * The workload identity is never accepted from the body. It is derived from
+ * the bootstrap credential that authenticated the caller.
+ */
 const issueSchema = z
   .object({
-    workload: z.string().trim().min(1).max(128).regex(/^[a-z0-9-]+$/),
-    scopes: z.array(z.string().trim().min(1).max(128)).default([]),
+    scopes: z.array(z.string().trim().min(1).max(128)).max(32).default([]),
+    audiences: z.array(z.string().trim().min(1).max(128)).max(8).optional(),
   })
   .strict();
 
@@ -57,6 +67,17 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
   return sortedA.every((value, index) => value === sortedB[index]);
 }
 
+/** Constant-time comparison that does not reveal credential length. */
+function secretEquals(presented: string, expected: string): boolean {
+  const a = createHash("sha256").update(presented, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+function isTerminal(state: string): boolean {
+  return state === "FAILED" || state === "CANCELLED" || state === "COMPLETED";
+}
+
 export function createSTSRouter(deps: STSDeps): Router {
   const router = Router();
 
@@ -67,6 +88,9 @@ export function createSTSRouter(deps: STSDeps): Router {
       throw new UnauthenticatedError(verdict.reason ?? "missing or invalid workload token");
     }
     const ctx = verdict.context;
+    if (!ctx.audience.includes(STS_WORKLOAD_AUDIENCE)) {
+      throw new AppError("forbidden", "workload token was not issued for the STS", 403);
+    }
     if (!ctx.scopes.includes(scope)) {
       throw new AppError("forbidden", `workload token lacks '${scope}' scope`, 403);
     }
@@ -74,6 +98,50 @@ export function createSTSRouter(deps: STSDeps): Router {
       throw new AppError("forbidden", `only the '${caller}' workload may call this endpoint`, 403);
     }
     return ctx;
+  };
+
+  /**
+   * Match a presented bootstrap credential to exactly one workload. The secret
+   * itself is the workload identity; no request field can change it.
+   */
+  const authenticateBootstrap = async (
+    presented: string | undefined,
+  ): Promise<WorkloadId> => {
+    if (deps.secrets === undefined) {
+      throw new AppError("internal_error", "secret provider is not configured", 500);
+    }
+    if (presented === undefined || presented.length === 0) {
+      throw new UnauthenticatedError("missing workload bootstrap credential");
+    }
+
+    let matched: WorkloadId | undefined;
+    for (const workload of WORKLOAD_IDS) {
+      let expected: string;
+      try {
+        expected = (await deps.secrets.get(WORKLOAD_BOOTSTRAP_SECRETS[workload])).value;
+      } catch {
+        // A workload without a configured credential can never authenticate.
+        continue;
+      }
+      // Evaluate every configured credential so timing does not disclose which
+      // workload matched.
+      if (secretEquals(presented, expected)) {
+        if (matched !== undefined && matched !== workload) {
+          // Two workloads configured with the same credential are ambiguous.
+          // Fail closed instead of silently choosing one identity.
+          throw new AppError(
+            "internal_error",
+            "ambiguous workload bootstrap credential configuration",
+            500,
+          );
+        }
+        matched = workload;
+      }
+    }
+    if (matched === undefined) {
+      throw new UnauthenticatedError("invalid workload bootstrap credential");
+    }
+    return matched;
   };
 
   // Gateway workload -> mint a run-bound token from the trusted run record.
@@ -89,14 +157,17 @@ export function createSTSRouter(deps: STSDeps): Router {
 
     const run = await deps.repos.runs.get(parsed.data.runId);
     if (!run) throw new AppError("not_found", "run not found", 404);
-    if (run.state === "FAILED" || run.state === "CANCELLED" || run.state === "COMPLETED") {
+    if (isTerminal(run.state)) {
       throw new AppError("forbidden", `run '${run.runId}' is ${run.state}; cannot mint a token`, 403);
     }
     if (run.userId === undefined || run.userId.length === 0) {
       throw new AppError("forbidden", "run is not bound to an authenticated user", 403);
     }
-    // The gateway must never expand permissions: targets must match the
-    // user-approved run scope exactly, and actions stay within the run grant.
+
+    // The STS independently derives the grant from the trusted run record.
+    // The gateway may ask for a subset of the fixed action set, but it cannot
+    // widen targets, tenant, user or actions. Targets must match the approved
+    // run scope exactly.
     if (!sameSet(parsed.data.targets, [...run.scope.targets])) {
       throw new AppError("forbidden", "requested targets do not match the run's approved scope", 403);
     }
@@ -108,11 +179,13 @@ export function createSTSRouter(deps: STSDeps): Router {
       userId: run.userId,
       ...(run.tenantId !== undefined ? { tenantId: run.tenantId } : {}),
       runId: run.runId,
+      // Canonical trusted targets, not the request spelling/order.
       targets: [...run.scope.targets],
       actions: [...parsed.data.actions],
       correlationId: parsed.data.correlationId,
       scopes: [...A2A_SCOPES],
     });
+    deps.log.info({ runId: run.runId, actions: parsed.data.actions.length }, "run token minted");
     res.status(200).json({ token });
   });
 
@@ -137,29 +210,54 @@ export function createSTSRouter(deps: STSDeps): Router {
     if (!runVerdict.valid || runVerdict.context === undefined || runVerdict.context.runId === "") {
       throw new AppError("forbidden", "invalid run token presented for exchange", 403);
     }
-    const grantedActions = runVerdict.context.permittedActions;
+    const context = runVerdict.context;
+    // A run token must be gateway-minted. A child token or any other workload
+    // token can never be escalated back into a run grant.
+    if (context.caller !== "workload:gateway") {
+      throw new AppError("forbidden", "run token was not issued to the gateway", 403);
+    }
+    const grantedActions = context.permittedActions;
     if (grantedActions.some((action) => !RUN_ACTIONS.includes(action))) {
       throw new AppError("forbidden", "run token carries actions beyond the run grant", 403);
     }
-    // The orchestrator can never widen its own grant: every child action must
-    // already be present in the presented run token's permitted actions.
     if (actions.some((action) => !grantedActions.includes(action))) {
       throw new AppError("forbidden", "requested child actions exceed the run token grant", 403);
     }
-    const run = await deps.repos.runs.get(runVerdict.context.runId);
+
+    const run = await deps.repos.runs.get(context.runId);
     if (!run) throw new AppError("not_found", "run not found", 404);
-    if (run.state === "FAILED" || run.state === "CANCELLED") {
+    if (isTerminal(run.state)) {
       throw new AppError("forbidden", `run '${run.runId}' is ${run.state}; cannot exchange tokens`, 403);
+    }
+
+    // Independently re-bind the signed run grant to the trusted run record.
+    // The STS never trusts a gateway-provided tenant/user/target/action claim.
+    if (run.userId === undefined || run.userId !== context.userId) {
+      throw new AppError("forbidden", "run token user does not match the trusted run record", 403);
+    }
+    if ((run.tenantId ?? "") !== (context.tenantId ?? "")) {
+      throw new AppError("forbidden", "run token tenant does not match the trusted run record", 403);
+    }
+    if (!sameSet([...run.scope.targets], [...context.scopeTargets])) {
+      throw new AppError("forbidden", "run token targets do not match the trusted run record", 403);
+    }
+    if (actions.some((action) => !RUN_ACTIONS.includes(action))) {
+      throw new AppError("forbidden", "requested child actions exceed the run grant", 403);
     }
 
     if (deps.tokenIssuer === undefined) {
       throw new AppError("internal_error", "token issuer is not configured", 500);
     }
-    const child = await deps.tokenIssuer.exchangeRunToken(runToken, { audience, actions, actor: "workload:orchestrator" });
+    const child = await deps.tokenIssuer.exchangeRunToken(runToken, {
+      audience,
+      actions,
+      actor: "workload:orchestrator",
+    });
+    deps.log.info({ runId: run.runId, audience, actions: actions.length }, "child token exchanged");
     res.status(200).json({ token: child });
   });
 
-  // Any workload with the bootstrap secret -> its own short-lived workload token.
+  // Workload-specific bootstrap -> that workload's short-lived workload token.
   router.post("/internal/token-issue", async (req, res) => {
     const parsed = issueSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -168,15 +266,36 @@ export function createSTSRouter(deps: STSDeps): Router {
     if (deps.tokenIssuer === undefined || deps.secrets === undefined) {
       throw new AppError("internal_error", "token issuer is not configured", 500);
     }
-    const secret = await deps.secrets.get("WORKLOAD_BOOTSTRAP");
-    const presented = req.headers["x-bootstrap"] as string | undefined;
-    if (presented !== secret.value) {
-      throw new UnauthenticatedError("invalid bootstrap secret");
+
+    const bootstrapHeader = req.headers["x-bootstrap"];
+    const workload = await authenticateBootstrap(
+      typeof bootstrapHeader === "string" ? bootstrapHeader : undefined,
+    );
+
+    const allowedScopes = WORKLOAD_SCOPES[workload];
+    if (parsed.data.scopes.some((scope) => !allowedScopes.includes(scope))) {
+      throw new AppError(
+        "forbidden",
+        `requested scopes are not permitted for workload '${workload}'`,
+        403,
+      );
     }
-    const token = await deps.tokenIssuer.mintWorkloadToken(parsed.data.workload, [
-      INTERNAL_ISSUE_SCOPE,
-      ...parsed.data.scopes,
-    ]);
+
+    const allowedAudiences = WORKLOAD_AUDIENCES[workload];
+    const audiences = parsed.data.audiences ?? [...allowedAudiences];
+    if (
+      audiences.length === 0 ||
+      audiences.some((audience) => !allowedAudiences.includes(audience))
+    ) {
+      throw new AppError(
+        "forbidden",
+        `requested audiences are not permitted for workload '${workload}'`,
+        403,
+      );
+    }
+
+    const token = await deps.tokenIssuer.mintWorkloadToken(workload, parsed.data.scopes, audiences);
+    deps.log.info({ workload, scopes: parsed.data.scopes.length }, "workload token issued");
     res.status(200).json({ token });
   });
 

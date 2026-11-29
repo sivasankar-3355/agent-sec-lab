@@ -369,6 +369,8 @@ export class OrchestratorHandler implements A2AHandler {
         taskId: rootTaskId,
       });
 
+      if (!(await this.assertGrantLive(runId, rootTaskId))) return;
+
       const children = planRun(run, rootTaskId);
       let currentPhase: RunState = "STARTED";
       const failures: Array<{ taskId: string; kind: TaskKind; code: string; message: string }> = [];
@@ -381,6 +383,10 @@ export class OrchestratorHandler implements A2AHandler {
           await this.cancelRun(runId, rootTaskId, "host cancelled the run");
           return;
         }
+        // The signed run grant is the authority for every child exchange. A
+        // run that outlives its token stops instead of continuing with an
+        // expired authorization context.
+        if (!(await this.assertGrantLive(runId, rootTaskId))) return;
 
         // Report depends on at least one successful recon for a non-empty
         // scope. Recon targets are independent, so partial successes still let
@@ -808,6 +814,33 @@ export class OrchestratorHandler implements A2AHandler {
       taskId: rootTaskId,
       data: { reason },
     });
+  }
+
+  /**
+   * Refuse to start or continue child work once the verified run grant has
+   * expired. The orchestrator must not keep operating on stale authority.
+   */
+  private async assertGrantLive(runId: string, rootTaskId: string): Promise<boolean> {
+    const grant = this.runGrants.get(runId);
+    if (grant === undefined) return true;
+    const expires = Date.parse(grant.expiresAt);
+    if (!Number.isNaN(expires) && expires > Date.now()) return true;
+
+    void this.audit.emit({
+      type: "run.authorization.expired",
+      ts: new Date().toISOString(),
+      traceId: rootTaskId,
+      runId,
+      taskId: rootTaskId,
+      data: { reason: "run authorization context expired" },
+    });
+    await this.failRun(
+      runId,
+      rootTaskId,
+      "run_token_expired: run authorization context expired; token renewal is required",
+      "run_token_expired",
+    );
+    return false;
   }
 
   private async failRun(

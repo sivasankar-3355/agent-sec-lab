@@ -34,9 +34,17 @@ export interface ToolRuntime {
 }
 
 /**
+ * Operational repositories exposed to code-owned operations. Memory-owned
+ * stores (documents, memories, Qdrant knowledge) are deliberately absent:
+ * those are reachable only through `MemoryService`.
+ */
+export type OperationRepositories = Pick<Repositories, "findings" | "reports">;
+
+/**
  * Trusted context for a code-owned tool operation. It deliberately does not
  * expose raw DB clients, connection strings, sandbox/network providers or
- * unrestricted request data.
+ * unrestricted request data, and it exposes only the operational repositories
+ * the code-owned operations need.
  */
 export interface ToolOperationContext {
   readonly request: ToolExecutionRequest;
@@ -44,7 +52,7 @@ export interface ToolOperationContext {
   readonly policy: PolicyProvider;
   readonly model: ModelProvider;
   readonly crypto: CryptoProvider;
-  readonly repos: Repositories;
+  readonly repos: OperationRepositories;
   readonly memory?: MemoryService;
   readonly runtime: ToolRuntime;
   readonly budget: OperationBudget;

@@ -30,6 +30,13 @@ Roles are bound to workload identities (agents/gateway) and to user scopes:
 Capability data lives in `policies/v1/authz.rego` (`recon_actions`,
 `knowledge_actions`, `report_actions`, `api_scopes`, `child_agents`).
 
+Workload bootstrap credentials are now workload-specific
+(`WORKLOAD_BOOTSTRAP_<WORKLOAD>`). The STS derives the workload identity from
+the authenticated credential, validates requested scopes/audiences against a
+code-owned ceiling, and re-binds minted run/child tokens to the trusted run
+record. The fixed run grant includes `knowledge.index`, but only
+`a2a:knowledge` may receive it. See `docs/security-remediation-1-6.md`.
+
 ## 3. ABAC attributes
 
 Each PEP provides a normalized attribute set to OPA:

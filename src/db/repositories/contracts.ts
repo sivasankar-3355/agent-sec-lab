@@ -79,8 +79,22 @@ export interface ReportsRepository {
   }): Promise<ReportRecord>;
 }
 
+/**
+ * Mandatory MongoDB-side document isolation. It mirrors the Qdrant filter so a
+ * retrieved document is already inside the caller's owner/tenant/run boundary.
+ */
+export interface DocumentIsolation {
+  ownerUserId: string;
+  /** When set, only this tenant matches; otherwise only tenant-less documents. */
+  tenantId?: string;
+  /** Run-bound callers may see shared documents plus documents from this run. */
+  runId?: string;
+  /** Include owner-less (global) documents, matching the vector filter. */
+  includeUnowned?: boolean;
+}
+
 export interface DocumentsRepository {
-  get(docId: string): Promise<DocumentRecord | null>;
+  get(docId: string, isolation?: DocumentIsolation): Promise<DocumentRecord | null>;
   getByContentHash(contentHash: string): Promise<DocumentRecord | null>;
   create(input: {
     docId: string;

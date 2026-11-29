@@ -69,6 +69,7 @@ export function readMemoryActor(res: Response): MemoryActor {
     principal: principal?.principal ?? "",
     userId: readUserId(res),
     scopes: principal?.scopes ?? [],
+    ...(principal?.expiresAt !== undefined ? { expiresAt: principal.expiresAt } : {}),
   };
 }
 

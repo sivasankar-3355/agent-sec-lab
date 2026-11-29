@@ -24,7 +24,7 @@ export async function bootWorker(
 
   const stores = await connectStores(config, log);
   const repos = await createRepositories(stores.mongo!);
-  const security = buildSecurityProviders(config, log);
+  const security = buildSecurityProviders(config, log, "worker");
   const memory = createMemoryService({
     stores: createMemoryStores(stores.mongo!, stores.qdrant!),
     runs: repos.runs,

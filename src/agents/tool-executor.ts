@@ -11,6 +11,7 @@ import type {
 } from "../security/protocols.js";
 import type { ToolExecutionRequest, ToolExecutor } from "../security/tools/index.js";
 import { isDisallowedIp } from "../security/tools/index.js";
+import { parseSandboxResult, sandboxStepSchema } from "../security/sandbox/contracts.js";
 import { BudgetExceededError, type RunGovernor } from "../core/resilience/index.js";
 import type { Repositories } from "../db/repositories/build.js";
 import type { MemoryService } from "./memory.js";
@@ -96,7 +97,7 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
       policy: this.deps.policy,
       model: this.deps.model,
       crypto: this.deps.crypto,
-      repos: this.deps.repos,
+      repos: { findings: this.deps.repos.findings, reports: this.deps.repos.reports },
       ...(this.deps.memory !== undefined ? { memory: this.deps.memory } : {}),
       runtime,
       budget,
@@ -110,12 +111,16 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
    * boundary. The sandbox adapter must connect only to `target.addresses` and
    * honor `constraints.maxRedirects`.
    *
+   * The step is also parsed with its runtime schema: the operation is
+   * code-owned, but a step can cross a process boundary and TypeScript alone
+   * cannot certify serialized JSON.
+   *
    * When `expectedTarget` is supplied, the operation cannot substitute a
    * different (even public) target for the one the broker authorized.
    */
   async runStep(step: SandboxStep, expectedTarget?: ResolvedTarget): Promise<SandboxResult> {
-    if (step.target === undefined) {
-      throw new AppError("tool_target_denied", "sandbox step requires a pinned target", 403);
+    if (!sandboxStepSchema.safeParse(step).success) {
+      throw new AppError("tool_target_denied", "invalid sandbox step", 403);
     }
     if (expectedTarget !== undefined) {
       if (
@@ -126,7 +131,7 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
         throw new AppError("tool_target_denied", "sandbox step target does not match the authorized target", 403);
       }
     }
-    if (step.constraints === undefined || step.constraints.maxRedirects !== 0) {
+    if (step.constraints.maxRedirects !== 0) {
       throw new AppError("tool_target_denied", "sandbox step must forbid redirects", 403);
     }
     if (step.constraints.pinAddresses !== true) {
@@ -137,6 +142,17 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
         throw new AppError("tool_target_denied", "sandbox step target is no longer allowed", 403);
       }
     }
-    return this.deps.sandbox.run(step);
+    // The provider may be a separate process: never trust its JSON shape.
+    const result = parseSandboxResult(await this.deps.sandbox.run(step));
+    if (
+      result.kind === "http_snapshot" &&
+      result.response.bodySizeBytes > step.request.maxResponseBytes
+    ) {
+      return {
+        kind: "invalid_response",
+        reason: "worker response exceeds the requested size limit",
+      };
+    }
+    return result;
   }
 }

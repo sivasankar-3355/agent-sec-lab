@@ -12,13 +12,17 @@ import {
   testSecurity,
 } from "../helpers/testkit.js";
 import type { MemoryRecord } from "../../src/core/memory.js";
-import type { AuthTokenProvider, TokenVerdict } from "../../src/security/protocols.js";
+import type { TokenVerdict, UserAuthProvider } from "../../src/security/protocols.js";
 
 const log = createLogger("silent", false);
 const bearer = "Bearer test-token";
 
-class ReadOnlyMemoryAuth implements AuthTokenProvider {
+class ReadOnlyMemoryAuth implements UserAuthProvider {
   async createToken(): Promise<string> {
+    return "read-only-memory";
+  }
+
+  async mintUserToken(): Promise<string> {
     return "read-only-memory";
   }
 
@@ -314,7 +318,7 @@ describe("memory api", () => {
   });
 
   it("enforces separate memory permissions with default deny", async () => {
-    const security = opaSecurity(log, { authn: new ReadOnlyMemoryAuth() });
+    const security = opaSecurity(log, { overrides: { userAuth: new ReadOnlyMemoryAuth() } });
     const repos = new FakeRepositories();
     const stores = new FakeMemoryStores();
     const memory = makeMemoryService(security, repos.runs, stores);

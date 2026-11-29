@@ -6,8 +6,22 @@ import {
   SandboxUnavailableError,
 } from "../../src/core/errors.js";
 import { failClosedProviders } from "../../src/security/defaults.js";
+import type { SandboxStep } from "../../src/security/protocols.js";
 
 const silentLog = createLogger("silent" as never, false);
+
+const snapshotStep: SandboxStep = {
+  operation: "http.snapshot",
+  request: { method: "GET", timeoutMs: 1_000, maxResponseBytes: 1_024 },
+  target: {
+    input: "example.test",
+    canonical: "example.test",
+    host: "example.test",
+    addresses: ["93.184.216.34"],
+    allowPrivate: false,
+  },
+  constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
+};
 
 describe("fail-closed security defaults", () => {
   const p = failClosedProviders(silentLog);
@@ -18,7 +32,7 @@ describe("fail-closed security defaults", () => {
   });
 
   it("sandbox is unavailable", async () => {
-    await expect(p.sandbox.run({ name: "step", input: {} })).rejects.toBeInstanceOf(SandboxUnavailableError);
+    await expect(p.sandbox.run(snapshotStep)).rejects.toBeInstanceOf(SandboxUnavailableError);
   });
 
   it("policy returns a default-deny violation", async () => {

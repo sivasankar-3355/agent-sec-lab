@@ -37,14 +37,24 @@ export class STSClient implements TokenExchanger {
     this.timeoutMs = options.timeoutMs ?? 5000;
   }
 
-  async issue(workload: string, scopes: readonly string[]): Promise<string> {
+  /**
+   * Request the caller's own workload token. The workload identity is implied
+   * by the bootstrap credential; the caller cannot name another workload.
+   */
+  async issue(
+    scopes: readonly string[],
+    audiences?: readonly string[],
+  ): Promise<string> {
     if (this.bootstrapSecret === undefined) {
       throw new A2AError("no bootstrap secret available to request a workload token", 503);
     }
     const response = await this.post(
       STS_ISSUE_PATH,
       { "x-bootstrap": this.bootstrapSecret },
-      { workload, scopes: [...scopes] },
+      {
+        scopes: [...scopes],
+        ...(audiences !== undefined ? { audiences: [...audiences] } : {}),
+      },
       "token issue",
     );
     if (!response.ok) {

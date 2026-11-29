@@ -15,12 +15,11 @@ const MAX_SEARCH_LIMIT = 100;
 
 /**
  * Translate the closed, typed filter into Qdrant conditions. Callers cannot
- * inject raw Qdrant filters or select a collection: the collection name is a
- * module constant and only owner/tenant fields are translated here.
+ * inject raw Qdrant filters, remove conditions or select a collection: the
+ * collection name is a module constant and only owner/tenant/run fields are
+ * translated here.
  */
-function buildVectorFilter(filter: VectorSearchFilter | undefined): Schemas["Filter"] | undefined {
-  if (filter === undefined) return undefined;
-
+function buildVectorFilter(filter: VectorSearchFilter): Schemas["Filter"] {
   const must: Schemas["Condition"][] = [];
   // Tenant: exact match when known; otherwise only tenant-less documents.
   if (filter.tenantId !== undefined && filter.tenantId !== "") {
@@ -39,6 +38,22 @@ function buildVectorFilter(filter: VectorSearchFilter | undefined): Schemas["Fil
     // Without an identity, only global (owner-less) documents are eligible.
     must.push({ is_empty: { key: "owner_user_id" } });
   }
+
+  // Run isolation is mandatory:
+  // - run-bound caller: shared documents (no run_id) or documents for exactly
+  //   this run;
+  // - caller without a run: shared documents only.
+  // A run-scoped document from another run can never match.
+  const runScope: Schemas["Filter"] =
+    filter.runId !== undefined && filter.runId !== ""
+      ? {
+          should: [
+            { is_empty: { key: "run_id" } },
+            { key: "run_id", match: { value: filter.runId } },
+          ],
+        }
+      : { must: [{ is_empty: { key: "run_id" } }] };
+  must.push(runScope);
 
   const out: Schemas["Filter"] = { must };
   if (should.length > 0) out.should = should;
@@ -67,7 +82,7 @@ export class QdrantKnowledgeVectorStore implements KnowledgeVectorStore {
   private async ensurePayloadIndexes(): Promise<void> {
     if (this.payloadIndexesReady) return;
     const client = this.store.getClient();
-    for (const field_name of ["owner_user_id", "tenant_id"]) {
+    for (const field_name of ["owner_user_id", "tenant_id", "run_id"]) {
       try {
         await client.createPayloadIndex(COLLECTION, { field_name, field_schema: "keyword" });
       } catch {
@@ -107,19 +122,21 @@ export class QdrantKnowledgeVectorStore implements KnowledgeVectorStore {
   async search(
     queryVector: readonly number[],
     limit: number,
-    filter?: VectorSearchFilter,
+    filter: VectorSearchFilter,
   ): Promise<readonly VectorHit[]> {
     const client = this.store.getClient();
     const { exists } = await client.collectionExists(COLLECTION);
     if (!exists) return [];
 
     const bounded = Math.min(Math.max(1, Math.trunc(limit)), MAX_SEARCH_LIMIT);
+    // The filter is mandatory and code-built; a retrieval without authorization
+    // boundaries is refused rather than turned into a global query.
     const qdrantFilter = buildVectorFilter(filter);
     const result = await client.query(COLLECTION, {
       query: [...queryVector],
       limit: bounded,
       with_payload: true,
-      ...(qdrantFilter !== undefined ? { filter: qdrantFilter } : {}),
+      filter: qdrantFilter,
     });
     return result.points.map((point) => ({
       docId: point.payload?.doc_id as string,

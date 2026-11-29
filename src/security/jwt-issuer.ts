@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { b64url, encodeJwt, verifyJwtSignature, publicKeyFromPrivate } from "./jwt.js";
+import { STS_WORKLOAD_AUDIENCE } from "./audience.js";
 import type {
   AuthTokenProvider,
   MintRunTokenInput,
@@ -178,9 +179,19 @@ export class JwtTokenService extends JwtVerifier implements TokenIssuer {
     );
   }
 
-  async mintWorkloadToken(workload: string, scopes: readonly string[]): Promise<string> {
+  async mintWorkloadToken(
+    workload: string,
+    scopes: readonly string[],
+    audiences: readonly string[] = [STS_WORKLOAD_AUDIENCE],
+  ): Promise<string> {
     return this.sign(
-      { kind: "workload", sub: `workload:${workload}`, actor: `workload:${workload}`, aud: [], scopes: [...scopes] },
+      {
+        kind: "workload",
+        sub: `workload:${workload}`,
+        actor: `workload:${workload}`,
+        aud: [...audiences],
+        scopes: [...scopes],
+      },
       this.workloadTtlSec,
     );
   }

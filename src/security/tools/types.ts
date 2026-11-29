@@ -76,6 +76,8 @@ export interface ToolActor {
   approvedTargets: readonly string[];
   audience: readonly string[];
   caller: string;
+  /** Verified token expiry; tool execution may never outlive it. */
+  tokenExpiresAt: string;
 }
 
 export interface ToolRequest {

@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { createLogger } from "../../src/core/logger.js";
 import { failClosedProviders } from "../../src/security/defaults.js";
+import type { SandboxStep } from "../../src/security/protocols.js";
+
+const snapshotStep: SandboxStep = {
+  operation: "http.snapshot",
+  request: { method: "GET", timeoutMs: 1_000, maxResponseBytes: 1_024 },
+  target: {
+    input: "example.test",
+    canonical: "example.test",
+    host: "example.test",
+    addresses: ["93.184.216.34"],
+    allowPrivate: false,
+  },
+  constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
+};
 
 describe("M4 fail-closed matrix", () => {
   const security = failClosedProviders(createLogger("silent", false));
@@ -26,7 +40,7 @@ describe("M4 fail-closed matrix", () => {
   });
 
   it("sandbox is unavailable by default", async () => {
-    await expect(security.sandbox.run({ name: "step", input: {} })).rejects.toThrow();
+    await expect(security.sandbox.run(snapshotStep)).rejects.toThrow();
   });
 
   it("embedding is unavailable by default", async () => {

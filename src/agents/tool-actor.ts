@@ -49,5 +49,6 @@ export function toolActorOf(agent: string, task: VerifiedTaskInput): ToolActor {
     approvedTargets: [...authz.scopeTargets],
     audience: [...authz.audience],
     caller: authz.caller,
+    tokenExpiresAt: authz.expiresAt,
   };
 }

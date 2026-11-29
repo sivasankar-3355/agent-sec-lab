@@ -153,6 +153,16 @@ describe("cross-service token substitution", () => {
     const res = await request(app).get("/api/v1/me").set("Authorization", `Bearer ${runToken}`);
     expect(res.status).toBe(401);
   });
+
+  it("never falls back to workload authentication when user auth is unavailable", async () => {
+    // The workload verifier accepts test-token, but the user-facing API must
+    // fail closed because no dedicated user-auth provider is configured.
+    const security = testSecurity(log, { userAuth: undefined });
+    const app = createApp({ log, security, stores: {}, repos: new FakeRepositories() });
+    const res = await request(app).get("/api/v1/me").set("Authorization", "Bearer test-token");
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe("unauthorized");
+  });
 });
 
 describe("key separation", () => {
@@ -191,7 +201,7 @@ describe("key separation", () => {
       STS_PRIVATE_KEY: privateKey,
       STS_PUBLIC_KEY: publicKey,
     });
-    const security = buildSecurityProviders(config, log);
+    const security = buildSecurityProviders(config, log, "sts");
     expect(security.tokenIssuer).toBeDefined();
     expect(security.userAuth).toBeUndefined();
     const token = await security.tokenIssuer!.mintWorkloadToken("orchestrator", []);

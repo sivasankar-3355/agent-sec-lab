@@ -1,4 +1,4 @@
-import { MongoServerError, type Collection, type Db } from "mongodb";
+import { MongoServerError, type Collection, type Db, type Filter } from "mongodb";
 import { newId } from "../../core/ids.js";
 import type {
   DocumentRecord,
@@ -13,6 +13,7 @@ import type {
 } from "../../core/domain.js";
 import type {
   DocumentsRepository,
+  DocumentIsolation,
   FindingsRepository,
   ReportsRepository,
   RunsRepository,
@@ -408,8 +409,25 @@ class MongoDocumentsRepository implements DocumentsRepository {
     this.collection = db.collection<MongoDoc>("documents");
   }
 
-  async get(docId: string): Promise<DocumentRecord | null> {
-    const doc = await this.collection.findOne({ _id: docId });
+  async get(docId: string, isolation?: DocumentIsolation): Promise<DocumentRecord | null> {
+    // `$in` with null matches both null and missing fields in MongoDB, which
+    // is what "shared" means for run/tenant isolation.
+    const filter: Record<string, unknown> = { _id: docId };
+    if (isolation !== undefined) {
+      filter.ownerUserId =
+        isolation.includeUnowned === true
+          ? { $in: [isolation.ownerUserId, null, ""] }
+          : isolation.ownerUserId;
+      filter.tenantId =
+        isolation.tenantId !== undefined && isolation.tenantId !== ""
+          ? isolation.tenantId
+          : { $in: [null, ""] };
+      filter.runId =
+        isolation.runId !== undefined && isolation.runId !== ""
+          ? { $in: [null, "", isolation.runId] }
+          : { $in: [null, ""] };
+    }
+    const doc = await this.collection.findOne(filter as Filter<MongoDoc>);
     return doc ? this.toRecord(doc) : null;
   }
 

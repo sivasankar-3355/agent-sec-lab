@@ -2,7 +2,7 @@ import { loadConfig } from "../core/config.js";
 import { createLogger } from "../core/logger.js";
 import { buildSecurityProviders } from "../security/build.js";
 import { STSClient } from "../a2a/sts.js";
-import { INTERNAL_MINT_SCOPE } from "../security/audience.js";
+import { INTERNAL_MINT_SCOPE, WORKLOAD_BOOTSTRAP_SECRETS } from "../security/audience.js";
 import type { RunTokenMinter } from "../security/protocols.js";
 import { createApp } from "./app.js";
 import { buildRuntime, disconnectStores } from "./deps.js";
@@ -21,10 +21,12 @@ async function gatewaySTSClient(
   log: ReturnType<typeof createLogger>,
 ): Promise<RunTokenMinter | undefined> {
   if (config.STS_URL.length === 0) return undefined;
+  // A missing or role-disallowed bootstrap credential is a configuration
+  // error: fail startup instead of running without the ability to dispatch.
+  const secret = await security.secrets.get(WORKLOAD_BOOTSTRAP_SECRETS.gateway);
   try {
-    const secret = await security.secrets.get("WORKLOAD_BOOTSTRAP");
     const bootstrap = new STSClient(config.STS_URL, { bootstrapSecret: secret.value });
-    const workloadToken = await bootstrap.issue("gateway", [INTERNAL_MINT_SCOPE]);
+    const workloadToken = await bootstrap.issue([INTERNAL_MINT_SCOPE]);
     return new STSClient(config.STS_URL, { workloadToken });
   } catch (err) {
     // Fail closed: without an STS client no run token can be minted, so run
@@ -39,7 +41,7 @@ async function start(): Promise<void> {
   const log = createLogger(config.LOG_LEVEL);
 
   const runtime = await buildRuntime(config, log);
-  const security = buildSecurityProviders(config, log);
+  const security = buildSecurityProviders(config, log, "api");
   const sts = await gatewaySTSClient(config, security, log);
 
   const memory = createMemoryService({

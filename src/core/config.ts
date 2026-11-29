@@ -28,6 +28,11 @@ const envSchema = z.object({
   OPA_POLICY_DIR: z.string().trim().min(1).default("policies"),
   // Policy bundle version directory (default: v1).
   OPA_POLICY_VERSION: z.string().trim().min(1).default("v1"),
+  // ---- Process/key separation ----
+  // Optional explicit process role. The entrypoint also declares its role in
+  // code; a mismatch fails startup. Accepted values: api, orchestrator, sts,
+  // worker.
+  PROCESS_ROLE: z.enum(["api", "orchestrator", "sts", "worker"]).optional(),
   // ---- User authentication (API gateway only, HS256) ----
   // Dedicated symmetric secret. Never shared with the STS or worker agents.
   USER_JWT_SECRET: z.string().trim().default(""),

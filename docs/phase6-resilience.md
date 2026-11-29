@@ -411,8 +411,13 @@ broker tool consumption use one budget.
 - **No distributed rate limit.** Tool rate/concurrency limits remain
   per-process, as in Phase 5.
 - **Long runs vs token lifetime.** Run budgets may be configured up to 24h, but
-  workload/run token TTLs remain 30m by default; token renewal/rotation is a
-  pre-existing identity concern and is not added here.
+  workload/run token TTLs remain short (30m run token, 5m workload token by
+  default). Token renewal/rotation is a pre-existing identity concern and is
+  not added here. Execution is nevertheless fail-closed: the Tool Broker caps a
+  tool by the remaining run and token lifetime, memory operations reject an
+  expired context, and the orchestrator stops a run with `run_token_expired`
+  instead of continuing on stale authority. The gateway/orchestrator also need
+  credential renewal to run longer than the workload-token TTL.
 - **No OS/process/container isolation.** Phase 5’s in-process trust boundary is
   unchanged; a malicious in-process module can still import modules or build
   its own broker, exactly as documented in Phase 5. Phase 6 budgets/breakers are
@@ -420,8 +425,6 @@ broker tool consumption use one budget.
   Phase 7 must provide the sandboxed executor.
 - **No metrics backend.** Resilience events are emitted through the existing
   audit provider and pino logs; there is no Prometheus/dashboard change.
-- **`knowledge.index` remains absent from `RUN_ACTIONS`.** Pre-existing grant
-  limitation; not changed here.
 - **No attack-scenario testing** was performed in this phase.
 
 ## 11. Verification

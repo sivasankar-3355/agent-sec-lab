@@ -17,7 +17,12 @@ import {
   type ToolBroker,
   type ToolSpec,
 } from "../../src/security/tools/index.js";
-import type { AuthorizationProvider } from "../../src/security/protocols.js";
+import type {
+  AuthorizationProvider,
+  ResolvedTarget,
+  SandboxProvider,
+  SandboxStep,
+} from "../../src/security/protocols.js";
 import {
   DenyAllAuthorizationProvider,
   FakeRepositories,
@@ -32,6 +37,7 @@ import {
   TestTargetResolver,
   opaSecurity,
   testSecurity,
+  testSnapshotStep,
 } from "../helpers/testkit.js";
 
 const log = createLogger("silent", false);
@@ -84,6 +90,7 @@ function actorFor(
     approvedTargets: [...run.scope.targets],
     audience: [`a2a:${agent}`],
     caller: "workload:orchestrator",
+    tokenExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
     ...overrides,
   };
 }
@@ -610,6 +617,19 @@ describe("Phase-5 tool registry and broker", () => {
     expect(detected?.data).toMatchObject({ tier: "tool-output", source: "tool:test.output" });
   });
 
+  it("refuses tool execution with an expired authorization context", async () => {
+    const repos = new FakeRepositories();
+    const run = await seedRun(repos);
+    const broker = brokerFor({ repos, catalog: catalogFor(echoSpec, echoOperation) });
+
+    await expect(
+      broker.execute(
+        actorFor("recon", run, { tokenExpiresAt: new Date(Date.now() - 60_000).toISOString() }),
+        { name: "test.echo", args: {} },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "token_expired" });
+  });
+
   it("rejects an actor built without a verified run context", () => {
     expect(() =>
       toolActorOf("recon", {
@@ -646,7 +666,7 @@ describe("Phase-5 tool registry and broker", () => {
   });
 
   it("re-validates the pinned target and redirect policy at the executor boundary", async () => {
-    const target = {
+    const target: ResolvedTarget = {
       input: "host-1",
       canonical: "host-1",
       host: "host-1",
@@ -662,52 +682,91 @@ describe("Phase-5 tool registry and broker", () => {
       sandbox: new TestSandboxProvider(),
     });
 
-    await expect(executor.runStep({ name: "recon.snapshot", input: {} })).rejects.toMatchObject({
+    // A step that lost its target can only reach the executor as serialized
+    // data, so the runtime schema is what rejects it.
+    const withoutTarget = {
+      operation: "http.snapshot",
+      request: { method: "GET", timeoutMs: 1_000, maxResponseBytes: 1_024 },
+      constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
+    } as unknown as SandboxStep;
+
+    await expect(executor.runStep(withoutTarget)).rejects.toMatchObject({
       status: 403,
       code: "tool_target_denied",
     });
     await expect(
-      executor.runStep({
-        name: "recon.snapshot",
-        input: {},
-        target,
-        constraints: { maxRedirects: 1, allowPrivate: false, pinAddresses: true },
-      }),
+      executor.runStep(
+        testSnapshotStep({
+          target,
+          constraints: { maxRedirects: 1, allowPrivate: false, pinAddresses: true },
+        }),
+      ),
     ).rejects.toMatchObject({ status: 403, code: "tool_target_denied" });
     await expect(
-      executor.runStep({
-        name: "recon.snapshot",
-        input: {},
-        target,
-        constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: false },
-      }),
+      executor.runStep(
+        testSnapshotStep({
+          target,
+          constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: false },
+        }),
+      ),
     ).rejects.toMatchObject({ status: 403, code: "tool_target_denied" });
     await expect(
-      executor.runStep({
-        name: "recon.snapshot",
-        input: {},
-        target: { ...target, addresses: ["10.0.0.1"] },
-        constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
-      }),
+      executor.runStep(
+        testSnapshotStep({ target: { ...target, addresses: ["10.0.0.1"] } }),
+      ),
     ).rejects.toMatchObject({ status: 403, code: "tool_target_denied" });
 
     await expect(
-      executor.runStep({
-        name: "recon.snapshot",
-        input: {},
-        target: { ...target, canonical: "evil.test", host: "evil.test" },
-        constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
-      }, target),
+      executor.runStep(
+        testSnapshotStep({ target: { ...target, canonical: "evil.test", host: "evil.test" } }),
+        target,
+      ),
     ).rejects.toMatchObject({ status: 403, code: "tool_target_denied" });
 
-    await expect(
-      executor.runStep({
-        name: "recon.snapshot",
-        input: {},
-        target,
-        constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
+    await expect(executor.runStep(testSnapshotStep({ target }))).resolves.toMatchObject({
+      kind: "http_snapshot",
+    });
+  });
+
+  it("validates the worker result before trusting it", async () => {
+    const executorFor = (sandbox: SandboxProvider): LocalToolExecutor =>
+      new LocalToolExecutor(agentToolCatalog, {
+        audit: new TestAuditProvider(),
+        policy: new TestPolicyProvider(),
+        model: new TestModelProvider(),
+        crypto: new TestCryptoProvider(),
+        repos: new FakeRepositories(),
+        sandbox,
+      });
+
+    // A legacy/malformed payload must not be coerced into a success result.
+    const malformed = await executorFor({
+      async run() {
+        return { ok: true, output: { arbitrary: true } } as never;
+      },
+    }).runStep(testSnapshotStep());
+    expect(malformed).toMatchObject({ kind: "invalid_response" });
+
+    // A worker cannot exceed the size limit the main application requested.
+    const oversized = await executorFor({
+      async run() {
+        return {
+          kind: "http_snapshot",
+          response: {
+            target: "host-1",
+            statusCode: 200,
+            headers: {},
+            bodySizeBytes: 4_096,
+            durationMs: 5,
+          },
+        };
+      },
+    }).runStep(
+      testSnapshotStep({
+        request: { method: "GET", timeoutMs: 1_000, maxResponseBytes: 1_024 },
       }),
-    ).resolves.toMatchObject({ ok: true });
+    );
+    expect(oversized).toMatchObject({ kind: "invalid_response" });
   });
 
   it("refuses to seal a catalog that is missing an operation", () => {

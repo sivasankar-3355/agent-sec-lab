@@ -34,6 +34,13 @@ export interface VectorSearchFilter {
    * tenant-scoped content even before the per-document authorization check.
    */
   tenantId?: string;
+  /**
+   * Run isolation. When set, retrieval may return shared (no `run_id`)
+   * documents plus documents from exactly this run. When omitted, only
+   * shared documents are eligible. Callers cannot remove this filter: it is
+   * constructed by the Memory Service from verified context.
+   */
+  runId?: string;
 }
 
 export interface VectorHit {
@@ -46,7 +53,7 @@ export interface KnowledgeVectorStore {
   search(
     queryVector: readonly number[],
     limit: number,
-    filter?: VectorSearchFilter,
+    filter: VectorSearchFilter,
   ): Promise<readonly VectorHit[]>;
 }
 

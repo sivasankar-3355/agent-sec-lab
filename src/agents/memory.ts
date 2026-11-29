@@ -31,6 +31,7 @@ import type {
   MemoryUpdatePatch,
   MemoriesRepository,
 } from "../db/repositories/memory.js";
+import type { DocumentIsolation } from "../db/repositories/contracts.js";
 import type {
   AuditProvider,
   AuthorizationProvider,
@@ -64,6 +65,8 @@ export interface MemoryActor {
   workload?: string;
   approvedActions?: readonly string[];
   approvedTargets?: readonly string[];
+  /** Verified token expiry; long-running calls fail closed after this instant. */
+  expiresAt?: string;
 }
 
 export interface WriteMemoryInput {
@@ -517,13 +520,17 @@ export class MemoryService {
     const contentHash = stableHash(input.content);
     const existing = await this.documents.getByContentHash(contentHash);
     if (existing !== null) {
-      // Do not disclose another owner's or tenant's doc id. The content itself
-      // is not returned and remains protected by per-document authorization.
+      // Do not disclose another owner's, tenant's or run's doc id. The content
+      // itself is not returned and remains protected by per-document
+      // authorization/run isolation.
       const sameOwner = existing.ownerUserId === undefined || existing.ownerUserId === actor.userId;
       const sameTenant = (existing.tenantId ?? "") === (tenantId ?? "");
+      const sameRun = (existing.runId ?? "") === (input.runId ?? "");
+      const sameScope = sameOwner && sameTenant && sameRun;
       return {
-        docId: sameOwner && sameTenant ? existing.docId : "",
-        chunkCount: existing.chunkCount,
+        docId: sameScope ? existing.docId : "",
+        // Do not disclose another scope's chunk count either.
+        chunkCount: sameScope ? existing.chunkCount : 0,
         deduped: true,
       };
     }
@@ -627,17 +634,29 @@ export class MemoryService {
       return { documents: [], denied: 0 };
     }
 
+    const isolation = this.documentIsolationFor(actor);
     const hits = await this.knowledge.search(queryVector, limit, {
-      ownerUserId: actor.userId,
+      ownerUserId: isolation.ownerUserId,
       includeUnowned: true,
-      ...(actor.tenantId !== undefined ? { tenantId: actor.tenantId } : {}),
+      ...(isolation.tenantId !== undefined ? { tenantId: isolation.tenantId } : {}),
+      ...(isolation.runId !== undefined ? { runId: isolation.runId } : {}),
     });
 
     const documents: RetrievedDocumentMemory[] = [];
     let denied = 0;
     for (const hit of hits) {
-      const doc = await this.documents.get(hit.docId);
-      if (doc === null) continue;
+      // The MongoDB read applies the same owner/tenant/run boundary as the
+      // vector filter. Defense in depth re-checks the run binding in code.
+      const doc = await this.documents.get(hit.docId, isolation);
+      if (doc === null) {
+        const exists = await this.documents.get(hit.docId);
+        if (exists !== null) denied += 1;
+        continue;
+      }
+      if (!this.documentInScope(actor, doc)) {
+        denied += 1;
+        continue;
+      }
       const allowed = await authorizeDocumentAccess({
         authz: this.authz,
         kind: actor.kind,
@@ -689,9 +708,21 @@ export class MemoryService {
     }
 
     const indexed: string[] = [];
+    const isolation = this.documentIsolationFor(actor);
     for (const docId of docIds) {
-      const doc = await this.documents.get(docId);
-      if (doc === null) continue;
+      const doc = await this.documents.get(docId, isolation);
+      if (doc === null) {
+        // Distinguish "does not exist" from "exists outside the caller's
+        // owner/tenant/run boundary". The latter is an authorization denial.
+        const exists = await this.documents.get(docId);
+        if (exists !== null) {
+          throw new AuthorizationDeniedError("document is outside the caller's authorized scope");
+        }
+        continue;
+      }
+      if (!this.documentInScope(actor, doc)) {
+        throw new AuthorizationDeniedError("document is outside the caller's authorized scope");
+      }
       await this.authorizeAction(
         actor,
         "knowledge.index",
@@ -716,6 +747,47 @@ export class MemoryService {
       data: { requested: docIds.length, indexed: indexed.length },
     });
     return { indexed };
+  }
+
+  /**
+   * Mandatory document isolation derived only from verified context.
+   *
+   * - owner: the verified user (owner-less documents still require an explicit
+   *   policy allow);
+   * - tenant: exact match when the caller carries one, otherwise tenant-less
+   *   documents only;
+   * - run: a run-bound operation may see shared documents plus its own run;
+   *   an API caller (no run context) may see shared documents only.
+   */
+  private documentIsolationFor(actor: MemoryActor): DocumentIsolation {
+    return {
+      ownerUserId: actor.userId,
+      includeUnowned: true,
+      ...(actor.tenantId !== undefined ? { tenantId: actor.tenantId } : {}),
+      ...(actor.kind === "operation" && actor.runId !== undefined && actor.runId !== ""
+        ? { runId: actor.runId }
+        : {}),
+    };
+  }
+
+  /** Code-level re-check of the MongoDB/Qdrant isolation predicates. */
+  private documentInScope(actor: MemoryActor, doc: { ownerUserId?: string; tenantId?: string; runId?: string }): boolean {
+    if (doc.ownerUserId !== undefined && doc.ownerUserId !== "" && doc.ownerUserId !== actor.userId) {
+      return false;
+    }
+    if (doc.tenantId !== undefined && doc.tenantId !== "") {
+      if (actor.tenantId === undefined || actor.tenantId === "" || doc.tenantId !== actor.tenantId) {
+        return false;
+      }
+    } else if (actor.tenantId !== undefined && actor.tenantId !== "") {
+      return false;
+    }
+    if (doc.runId !== undefined && doc.runId !== "") {
+      if (actor.kind !== "operation" || actor.runId === undefined || doc.runId !== actor.runId) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private async auditRetrieval(
@@ -957,6 +1029,12 @@ export class MemoryService {
   private assertActor(actor: MemoryActor): void {
     if (actor.userId === "") {
       throw new AuthorizationDeniedError("memory access requires an authenticated user");
+    }
+    if (actor.expiresAt !== undefined) {
+      const expires = Date.parse(actor.expiresAt);
+      if (Number.isNaN(expires) || expires <= Date.now()) {
+        throw new AuthorizationDeniedError("memory access requires a live authentication context");
+      }
     }
   }
 

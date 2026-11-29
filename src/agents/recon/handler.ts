@@ -11,6 +11,10 @@ import {
   auditPromptAssembly,
 } from "../../security/prompt/index.js";
 import { withDeadline } from "../../core/resilience/abort.js";
+import {
+  HTTP_SNAPSHOT_MAX_RESPONSE_BYTES,
+  HTTP_SNAPSHOT_MAX_TIMEOUT_MS,
+} from "../../security/sandbox/contracts.js";
 
 export const reconAcceptedKinds: readonly ["recon.run"] = ["recon.run"];
 
@@ -55,19 +59,30 @@ export const reconSnapshotOperation: ToolOperation = async (ctx) => {
   // The sandbox receives the pinned, canonical target envelope. It must
   // connect only to those addresses and must not follow redirects. The local
   // executor re-checks the envelope before dispatching it.
+  //
+  // The request carries only method/limits. Headers, proxy settings, Docker
+  // options and pinned addresses are never supplied here: the worker derives
+  // them from the trusted target envelope.
   const step = await ctx.runtime.runStep({
-    name: reconSnapshotTool.name,
-    input: { target: approvedTarget },
+    operation: "http.snapshot",
+    request: {
+      method: "GET",
+      timeoutMs: Math.max(
+        1,
+        Math.min(HTTP_SNAPSHOT_MAX_TIMEOUT_MS, Math.floor(ctx.budget.remainingMs())),
+      ),
+      maxResponseBytes: HTTP_SNAPSHOT_MAX_RESPONSE_BYTES,
+    },
     target,
-    constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
+    constraints: { maxRedirects: 0, allowPrivate: target.allowPrivate, pinAddresses: true },
   });
-  if (!step.ok) {
-    // Do not surface adapter output in the error: it is untrusted and may
+  if (step.kind !== "http_snapshot") {
+    // Do not surface the worker's reason: it is untrusted diagnostics and may
     // contain sensitive data. The broker audits only the failure.
     throw new PolicyViolationError("recon sandbox step failed");
   }
 
-  // The target and the sandbox output are untrusted data. They are rendered
+  // The target and the sandbox response are untrusted data. They are rendered
   // inside an attributed UNTRUSTED_DATA envelope, never into instructions.
   const assembly = assemblePrompt({
     agent: "recon",
@@ -79,7 +94,7 @@ export const reconSnapshotOperation: ToolOperation = async (ctx) => {
       {
         tier: "tool-output",
         source: `tool:${reconSnapshotTool.name}`,
-        content: toolOutputText(step.output),
+        content: toolOutputText(step.response),
       },
     ],
   });

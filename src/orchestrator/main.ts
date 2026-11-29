@@ -9,7 +9,12 @@ import { createA2ARouter } from "../a2a/server.js";
 import { STSClient } from "../a2a/sts.js";
 import { AgentClientsBroker } from "../agents/orchestrator/broker.js";
 import { OrchestratorHandler } from "../agents/orchestrator/handler.js";
-import { A2A_SCOPES, INTERNAL_EXCHANGE_SCOPE, a2aAudience } from "../security/audience.js";
+import {
+  A2A_SCOPES,
+  INTERNAL_EXCHANGE_SCOPE,
+  WORKLOAD_BOOTSTRAP_SECRETS,
+  a2aAudience,
+} from "../security/audience.js";
 import { RunGovernor } from "../core/resilience/index.js";
 import { RedisRunBudgetStore } from "../db/run-budget-store.js";
 
@@ -19,7 +24,7 @@ async function start(): Promise<void> {
 
   const stores = await connectStores(config, log);
   const repos = await createRepositories(stores.mongo!);
-  const security = buildSecurityProviders(config, log);
+  const security = buildSecurityProviders(config, log, "orchestrator");
   const coordinator = createRedisCoordinator(stores.redis!);
   // Run budgets are shared with every worker through the existing Redis store.
   const governor = new RunGovernor({ store: new RedisRunBudgetStore(stores.redis!) });
@@ -28,21 +33,18 @@ async function start(): Promise<void> {
   // Its workload token must come from the dedicated STS: either via the
   // bootstrap-secret token-issue endpoint, or (EKS) workload identity.
   let workloadToken: string | undefined;
-  try {
-    if (config.STS_URL.length > 0) {
-      let bootstrap: string;
-      try {
-        const secret = await security.secrets.get("WORKLOAD_BOOTSTRAP");
-        bootstrap = secret.value;
-      } catch (err) {
-        throw new Error(`no WORKLOAD_BOOTSTRAP secret available: ${err instanceof Error ? err.message : "unknown"}`);
-      }
-      const stsBootstrap = new STSClient(config.STS_URL, { bootstrapSecret: bootstrap });
-      workloadToken = await stsBootstrap.issue("orchestrator", [INTERNAL_EXCHANGE_SCOPE, ...A2A_SCOPES]);
+  if (config.STS_URL.length > 0) {
+    // Missing or role-disallowed credentials are configuration errors and
+    // stop startup. An unreachable STS is an availability failure: continue
+    // with child delegation failing closed.
+    const secret = await security.secrets.get(WORKLOAD_BOOTSTRAP_SECRETS.orchestrator);
+    try {
+      const stsBootstrap = new STSClient(config.STS_URL, { bootstrapSecret: secret.value });
+      workloadToken = await stsBootstrap.issue([INTERNAL_EXCHANGE_SCOPE, ...A2A_SCOPES]);
       log.info("orchestrator workload token issued by STS");
+    } catch (err) {
+      log.warn({ err }, "orchestrator workload token unavailable; child delegation fails closed");
     }
-  } catch (err) {
-    log.warn({ err }, "orchestrator workload token unavailable; child delegation fails closed");
   }
 
   const exchange = config.STS_URL.length > 0 && workloadToken !== undefined

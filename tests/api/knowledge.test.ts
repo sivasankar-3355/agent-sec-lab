@@ -8,6 +8,7 @@ import {
   makeMemoryService,
   testSecurity,
 } from "../helpers/testkit.js";
+import type { MemoryActor } from "../../src/agents/memory.js";
 
 const log = createLogger("silent", false);
 const bearer = "Bearer test-token";
@@ -17,7 +18,7 @@ function makeApp() {
   const repos = new FakeRepositories();
   const stores = new FakeMemoryStores();
   const memory = makeMemoryService(security, repos.runs, stores);
-  return { app: createApp({ log, security, stores: {}, repos, memory }), repos, stores };
+  return { app: createApp({ log, security, stores: {}, repos, memory }), repos, stores, memory };
 }
 
 describe("knowledge api", () => {
@@ -77,5 +78,65 @@ describe("knowledge api", () => {
     const { app } = makeApp();
     const res = await request(app).get("/api/v1/knowledge/search").set("Authorization", bearer);
     expect(res.status).toBe(422);
+  });
+
+  it("isolates run-scoped documents from the shared knowledge and other runs", async () => {
+    const { app, memory } = makeApp();
+
+    const runA = await request(app)
+      .post("/api/v1/runs")
+      .set("Authorization", bearer)
+      .send({ name: "run-a", scope: { targets: ["host-a"] } });
+    const runB = await request(app)
+      .post("/api/v1/runs")
+      .set("Authorization", bearer)
+      .send({ name: "run-b", scope: { targets: ["host-b"] } });
+    const runAId = runA.body.run_id as string;
+    const runBId = runB.body.run_id as string;
+
+    const ingest = async (source: string, content: string, runId?: string) => {
+      const res = await request(app)
+        .post("/api/v1/knowledge/documents")
+        .set("Authorization", bearer)
+        .send({ source, content, ...(runId !== undefined ? { run_id: runId } : {}) });
+      expect([200, 201]).toContain(res.status);
+      return res.body.doc_id as string;
+    };
+
+    const sharedDoc = await ingest("shared", "shared alpha knowledge");
+    const runADoc = await ingest("run-a", "run-a alpha knowledge", runAId);
+    const runBDoc = await ingest("run-b", "run-b alpha knowledge", runBId);
+
+    // A user-level (no run context) search sees shared knowledge only.
+    const apiSearch = await request(app)
+      .get("/api/v1/knowledge/search")
+      .set("Authorization", bearer)
+      .query({ q: "alpha" });
+    expect(apiSearch.status).toBe(200);
+    expect(apiSearch.body.hits.map((hit: { doc_id: string }) => hit.doc_id)).toEqual([sharedDoc]);
+
+    const actor: MemoryActor = {
+      kind: "operation",
+      principal: "workload:orchestrator",
+      userId: "tester",
+      runId: runAId,
+      agent: "knowledge",
+      workload: "orchestrator",
+      scopes: ["a2a:tasks/send"],
+      approvedActions: ["knowledge.search", "knowledge.index"],
+      approvedTargets: [],
+    };
+
+    const runASearch = await memory.searchDocuments(actor, { query: "alpha", limit: 10 });
+    const runADocIds = runASearch.documents.map((document) => document.docId);
+    expect(runADocIds).toContain(sharedDoc);
+    expect(runADocIds).toContain(runADoc);
+    expect(runADocIds).not.toContain(runBDoc);
+
+    // Indexing another run's document is denied, not silently skipped.
+    await expect(memory.indexDocuments(actor, [runBDoc])).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+    });
   });
 });

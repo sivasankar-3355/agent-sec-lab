@@ -32,12 +32,14 @@ import {
   A2A_SCOPES,
   INTERNAL_EXCHANGE_SCOPE,
   INTERNAL_MINT_SCOPE,
+  WORKLOAD_BOOTSTRAP_SECRETS,
   a2aAudience,
 } from "../../src/security/audience.js";
 
 const log = createLogger("silent", false);
 const identity = makeTestIdentity();
-const BOOTSTRAP = "boot-secret-e2e";
+const GATEWAY_BOOTSTRAP = "boot-secret-gateway-e2e";
+const ORCHESTRATOR_BOOTSTRAP = "boot-secret-orchestrator-e2e";
 
 function gatewaySecurity(): FailClosedSecurityProviders {
   // User auth (HS256) + real OPA authorization for the gateway API.
@@ -122,12 +124,15 @@ beforeAll(async () => {
   const stsSecurity = testSecurity(log, {
     authn: identity.verifier,
     tokenIssuer: identity.issuer,
-    secrets: new TestSecretProvider({ WORKLOAD_BOOTSTRAP: BOOTSTRAP }),
+    secrets: new TestSecretProvider({
+      [WORKLOAD_BOOTSTRAP_SECRETS.gateway]: GATEWAY_BOOTSTRAP,
+      [WORKLOAD_BOOTSTRAP_SECRETS.orchestrator]: ORCHESTRATOR_BOOTSTRAP,
+    }),
   });
   stsUrl = await bootServer(createSTSApp({ log, security: stsSecurity, stores: {}, repos }));
 
-  const orchestratorClient = new STSClient(stsUrl, { bootstrapSecret: BOOTSTRAP });
-  const orchestratorWorkload = await orchestratorClient.issue("orchestrator", [
+  const orchestratorClient = new STSClient(stsUrl, { bootstrapSecret: ORCHESTRATOR_BOOTSTRAP });
+  const orchestratorWorkload = await orchestratorClient.issue([
     INTERNAL_EXCHANGE_SCOPE,
     ...A2A_SCOPES,
   ]);
@@ -167,8 +172,8 @@ describe("Phase-1 delegated identity e2e (user -> gateway -> STS -> agents)", ()
     const userToken = await identity.userToken();
 
     // The gateway authenticates to the STS (bootstrap) purely to mint run tokens.
-    const bootstrap = new STSClient(stsUrl, { bootstrapSecret: BOOTSTRAP });
-    const gatewayWorkload = await bootstrap.issue("gateway", [INTERNAL_MINT_SCOPE]);
+    const bootstrap = new STSClient(stsUrl, { bootstrapSecret: GATEWAY_BOOTSTRAP });
+    const gatewayWorkload = await bootstrap.issue([INTERNAL_MINT_SCOPE]);
     const stsMinter = new STSClient(stsUrl, { workloadToken: gatewayWorkload });
 
     const api = createApp({

@@ -238,19 +238,26 @@ cannot dump memory without an owner and scope.
 
 - Payload now includes `owner_user_id` and `tenant_id` (plus the existing
   `doc_id`, `chunk_index`, `content_hash`, `source`, `title`, `run_id`).
-- `search(queryVector, limit, filter?)` translates a **closed, typed**
-  `VectorSearchFilter` into Qdrant conditions:
+- `search(queryVector, limit, filter)` requires a **closed, typed**
+  `VectorSearchFilter` and translates it into Qdrant conditions:
   - `tenantId` known → `must: { key: "tenant_id", match: { value } }`;
   - no tenant → `must: { is_empty: { key: "tenant_id" } }`, so tenant-scoped
     documents cannot match a tenant-less caller.
   - `ownerUserId` known → `should: [owner match, owner is_empty]` (owned plus
     global documents), or owner-only when `includeUnowned` is false;
   - no owner → `must: { is_empty: { key: "owner_user_id" } }`.
+  - `runId` known → nested `should: [run_id is_empty, run_id == runId]`; no
+    run → `must: { is_empty: { key: "run_id" } }`. A run-scoped document from
+    another run can never match, and an API caller without a run sees shared
+    knowledge only.
+- The filter is mandatory: there is no unfiltered/global retrieval path.
 - Callers cannot supply a collection name or raw Qdrant filter. The collection
   is the module constant `knowledge`, and `limit` is capped at 100.
-- Payload indexes on `owner_user_id` / `tenant_id` are created best-effort once
-  per process. They are an optimization only: the filter is always sent, so a
-  missing index cannot widen results.
+- Payload indexes on `owner_user_id` / `tenant_id` / `run_id` are created
+  best-effort once per process. They are an optimization only: the filter is
+  always sent, so a missing index cannot widen results.
+- MongoDB `DocumentsRepository.get(docId, isolation)` applies the same
+  owner/tenant/run predicates, and `MemoryService` re-checks them in code.
 - Per-document authorization (`authorizeDocumentAccess`) remains inside
   `MemoryService.searchDocuments` as defense in depth after the server-side
   filter.
@@ -267,8 +274,8 @@ does **not** expose memory/knowledge stores:
 
 | Process / agent | Repositories | Why |
 |---|---|---|
-| Recon Agent | `findings` | Persists validated security evidence. Findings are a separate collection, not trusted instructions and not memory. |
-| Report Agent | `runs`, `findings`, `reports` | Reads the run/finding context needed to render a report and stores the report artifact. |
+| Recon Agent operation | `findings` | Persists validated security evidence. Findings are a separate collection, not trusted instructions and not memory. |
+| Report Agent operation | `findings`, `reports` | Reads the run/finding context needed to render a report and stores the report artifact. The trusted run record is passed in the authorized request; the operation is not given the `runs` repository. |
 | Orchestrator | `runs`, `tasks` | Workflow state, idempotency and child-task bookkeeping. |
 | API gateway | `runs`, `tasks`, `findings`, `reports`, `users` | User-facing run/report/auth operations. |
 | STS | `runs` | Validates the trusted run record before minting/exchanging tokens. |
@@ -334,11 +341,12 @@ These are enforced in code, not by prompt text:
 1. **Live-store verification pending.** Mongo TTL, Qdrant payload filters and
    payload indexes are exercised by unit/API tests with fakes; they have not
    been run against real MongoDB/Qdrant in this phase (no Docker run here).
-2. **Legacy Qdrant points lack owner/tenant payload.** Documents indexed before
-   this change have no `owner_user_id`/`tenant_id`, so the server-side filter
-   treats them as global. The per-document authorization check still denies
-   access to another user's document, but a re-index is required to make the
-   server-side filter equally strict for historical data.
+2. **Legacy Qdrant points lack owner/tenant/run payload.** Documents indexed
+   before this change have no `owner_user_id`/`tenant_id`/`run_id`, so the
+   server-side filter treats them as global/shared. The per-document
+   authorization check still denies access to another user's document, but a
+   re-index is required to make run isolation equally strict for historical
+   data.
 3. **User JWTs do not carry a tenant claim.** A user token therefore cannot
    access tenant-scoped memory; tenant/bound memory is available to
    tenant-bearing workload identities and to run-scoped memory whose tenant is

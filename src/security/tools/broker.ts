@@ -386,6 +386,10 @@ export class ToolBroker {
     if (!actor.audience.includes(`a2a:${actor.agent}`)) {
       throw new AppError("forbidden", "token audience does not match the receiving agent", 403);
     }
+    const expires = Date.parse(actor.tokenExpiresAt);
+    if (Number.isNaN(expires) || expires <= this.now()) {
+      throw new AppError("token_expired", "tool execution requires a live authorization context", 403);
+    }
   }
 
   private async loadRun(actor: ToolActor, spec: ToolSpec): Promise<RunRecord> {
@@ -553,9 +557,19 @@ export class ToolBroker {
         504,
       );
     }
-    // The tool deadline is the smaller of its code-owned limit and the
-    // remaining trusted run budget, so a tool cannot outlive the run.
-    const timeoutMs = Math.max(1, Math.min(spec.limits.timeoutMs, remainingRunMs));
+    // A token that expired after the prechecks must not authorize execution.
+    const expires = Date.parse(actor.tokenExpiresAt);
+    const remainingTokenMs = expires - this.now();
+    if (Number.isNaN(expires) || remainingTokenMs <= 0) {
+      throw new AppError("token_expired", "tool execution requires a live authorization context", 403);
+    }
+    // The tool deadline is the smaller of its code-owned limit, the remaining
+    // trusted run budget and the remaining token lifetime, so a tool cannot
+    // silently continue past either authorization boundary.
+    const timeoutMs = Math.max(
+      1,
+      Math.min(spec.limits.timeoutMs, remainingRunMs, remainingTokenMs),
+    );
 
     const controller = new AbortController();
     const onParentAbort = (): void => controller.abort(new ToolAbortReason("cancelled"));

@@ -9,6 +9,7 @@ import {
   INTERNAL_EXCHANGE_SCOPE,
   INTERNAL_MINT_SCOPE,
   RUN_ACTIONS,
+  WORKLOAD_BOOTSTRAP_SECRETS,
 } from "../../src/security/audience.js";
 import type { FailClosedSecurityProviders } from "../../src/security/defaults.js";
 
@@ -276,13 +277,20 @@ describe("STS token-exchange (orchestrator delegation)", () => {
   });
 });
 
-describe("STS token-issue (workload bootstrap)", () => {
-  it("issues a workload token for the orchestrator with a valid bootstrap secret", async () => {
-    const { app } = stsApp({ secrets: new TestSecretProvider({ WORKLOAD_BOOTSTRAP: "boot-secret-1" }) });
+describe("STS token-issue (workload-specific bootstrap)", () => {
+  function bootstrapSecrets(): TestSecretProvider {
+    return new TestSecretProvider({
+      [WORKLOAD_BOOTSTRAP_SECRETS.gateway]: "gateway-secret-1",
+      [WORKLOAD_BOOTSTRAP_SECRETS.orchestrator]: "orchestrator-secret-1",
+    });
+  }
+
+  it("issues the orchestrator identity when the orchestrator credential is presented", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
     const res = await request(app)
       .post("/api/v1/internal/token-issue")
-      .set("x-bootstrap", "boot-secret-1")
-      .send({ workload: "orchestrator", scopes: [INTERNAL_EXCHANGE_SCOPE, ...A2A_SCOPES] });
+      .set("x-bootstrap", "orchestrator-secret-1")
+      .send({ scopes: [INTERNAL_EXCHANGE_SCOPE, ...A2A_SCOPES] });
     expect(res.status).toBe(200);
     const token = res.body.token as string;
     const verdict = await identity.verifier.verifyToken(token);
@@ -290,24 +298,98 @@ describe("STS token-issue (workload bootstrap)", () => {
     expect(verdict.principal).toBe("workload:orchestrator");
     expect(verdict.context?.caller).toBe("workload:orchestrator");
     expect(verdict.context?.scopes).toContain(INTERNAL_EXCHANGE_SCOPE);
+    expect(verdict.context?.audience).toEqual(["sts"]);
+  });
+
+  it("issues only the gateway identity from the gateway credential", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "gateway-secret-1")
+      .send({ scopes: [INTERNAL_MINT_SCOPE] });
+    expect(res.status).toBe(200);
+    const verdict = await identity.verifier.verifyToken(res.body.token as string);
+    expect(verdict.context?.caller).toBe("workload:gateway");
+    expect(verdict.context?.scopes).toEqual([INTERNAL_MINT_SCOPE]);
+  });
+
+  it("never lets the gateway credential obtain an orchestrator identity", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "gateway-secret-1")
+      .send({ scopes: [INTERNAL_EXCHANGE_SCOPE, ...A2A_SCOPES] });
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects scopes outside the authenticated workload's ceiling", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "gateway-secret-1")
+      .send({ scopes: [INTERNAL_EXCHANGE_SCOPE] });
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects an audience outside the authenticated workload's allowed set", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "gateway-secret-1")
+      .send({ scopes: [INTERNAL_MINT_SCOPE], audiences: ["a2a:recon"] });
+    expect(res.status).toBe(403);
+  });
+
+  it("accepts an explicit allowed audience", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "gateway-secret-1")
+      .send({ scopes: [INTERNAL_MINT_SCOPE], audiences: ["sts"] });
+    expect(res.status).toBe(200);
+    const verdict = await identity.verifier.verifyToken(res.body.token as string);
+    expect(verdict.context?.audience).toEqual(["sts"]);
+  });
+
+  it("rejects an argument that tries to select another workload", async () => {
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "gateway-secret-1")
+      .send({ workload: "orchestrator", scopes: [INTERNAL_MINT_SCOPE] });
+    expect(res.status).toBe(422);
+  });
+
+  it("fails closed when two workloads share the same bootstrap credential", async () => {
+    const { app } = stsApp({
+      secrets: new TestSecretProvider({
+        [WORKLOAD_BOOTSTRAP_SECRETS.gateway]: "shared-secret",
+        [WORKLOAD_BOOTSTRAP_SECRETS.orchestrator]: "shared-secret",
+      }),
+    });
+    const res = await request(app)
+      .post("/api/v1/internal/token-issue")
+      .set("x-bootstrap", "shared-secret")
+      .send({ scopes: [] });
+    expect(res.status).toBe(500);
   });
 
   it("rejects an invalid bootstrap secret", async () => {
-    const { app } = stsApp({ secrets: new TestSecretProvider({ WORKLOAD_BOOTSTRAP: "boot-secret-1" }) });
+    const { app } = stsApp({ secrets: bootstrapSecrets() });
     const res = await request(app)
       .post("/api/v1/internal/token-issue")
       .set("x-bootstrap", "wrong-secret")
-      .send({ workload: "orchestrator", scopes: [] });
+      .send({ scopes: [] });
     expect(res.status).toBe(401);
   });
 
-  it("fails closed when the bootstrap secret provider is not configured", async () => {
+  it("fails closed when no bootstrap credential is available", async () => {
     const { app } = stsApp();
     const res = await request(app)
       .post("/api/v1/internal/token-issue")
       .set("x-bootstrap", "anything")
-      .send({ workload: "orchestrator", scopes: [] });
-    expect(res.status).toBe(500);
+      .send({ scopes: [] });
+    expect(res.status).toBe(401);
   });
 });
 

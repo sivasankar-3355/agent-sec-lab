@@ -31,6 +31,7 @@ function memoryActorOf(actor: ToolActor): MemoryActor {
     workload: actor.workload,
     approvedActions: actor.approvedActions,
     approvedTargets: actor.approvedTargets,
+    expiresAt: actor.tokenExpiresAt,
   };
 }
 

@@ -18,6 +18,7 @@ import {
 } from "../../src/agents/orchestrator/broker.js";
 import { OrchestratorHandler } from "../../src/agents/orchestrator/handler.js";
 import type { MemoryActor, MemoryService } from "../../src/agents/memory.js";
+import type { VerifiedContext } from "../../src/security/protocols.js";
 import {
   FakeChildBroker,
   FakeCoordinator,
@@ -172,6 +173,55 @@ describe("Phase-6 orchestrator resilience", () => {
     expect((await repos.tasks.get(childTaskId))?.status).toBe("CANCELLED");
     expect((await repos.runs.get(run.runId))?.state).toBe("CANCELLED");
     expect((await repos.tasks.get(sent.task.taskId))?.status).toBe("CANCELLED");
+  });
+
+  it("fails the run instead of continuing with an expired run grant", async () => {
+    const repos = new FakeRepositories();
+    const broker = new FakeChildBroker();
+    const orchestrator = new OrchestratorHandler({
+      log,
+      audit: security.audit,
+      repos,
+      coordinator: new FakeCoordinator(),
+      children: broker,
+    });
+    const run = await repos.runs.create({
+      name: "expired",
+      scope: { targets: ["host-1"] },
+      userId: "user:alice",
+    });
+    const now = Date.now();
+    const verified: VerifiedContext = {
+      userId: "user:alice",
+      runId: run.runId,
+      scopeTargets: ["host-1"],
+      permittedActions: ["run.start", "recon.run"],
+      agent: "a2a:orchestrator",
+      audience: ["a2a:orchestrator"],
+      correlationId: "cid",
+      issuedAt: new Date(now - 120_000).toISOString(),
+      expiresAt: new Date(now - 60_000).toISOString(),
+      nonce: newId(),
+      caller: "workload:gateway",
+      scopes: ["a2a:tasks/send"],
+      algorithm: "RS256",
+      keyId: "test-key",
+    };
+
+    const sent = await orchestrator.taskSend(
+      {
+        taskId: newId(),
+        runId: run.runId,
+        kind: "run.start",
+        input: { scope: { targets: ["host-1"] } },
+      },
+      { verified, token: "run-token" },
+    );
+    await orchestrator.drain();
+
+    expect(broker.submitted).toHaveLength(0);
+    expect((await repos.runs.get(run.runId))?.state).toBe("FAILED");
+    expect((await repos.tasks.get(sent.task.taskId))?.error).toContain("run_token_expired");
   });
 
   it("isolates one failed recon target and completes with partial results", async () => {
@@ -536,6 +586,22 @@ describe("Phase-6 circuit breaker and timeouts", () => {
     await expect(service.searchDocuments(actor, { query: "slow" })).rejects.toMatchObject({
       status: 504,
       code: "timeout",
+    });
+  });
+
+  it("rejects memory work with an expired authorization context", async () => {
+    const repos = new FakeRepositories();
+    const service = makeMemoryService(security, repos.runs, new FakeMemoryStores());
+    const actor: MemoryActor = {
+      kind: "api",
+      principal: "user:alice",
+      userId: "user:alice",
+      scopes: ["knowledge:read"],
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+    await expect(service.searchDocuments(actor, { query: "stale" })).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
     });
   });
 });

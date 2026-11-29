@@ -34,29 +34,13 @@ export interface Decision {
   rule?: string;
 }
 
-export interface SandboxStep {
-  name: string;
-  input: unknown;
-  /**
-   * Verified target envelope. When present, the sandbox adapter MUST connect
-   * only to `addresses` (pinned) and MUST NOT follow redirects beyond
-   * `constraints.maxRedirects` without re-validating the destination with the
-   * same scope rules. The broker resolves and validates the addresses before
-   * the step is dispatched.
-   */
-  target?: ResolvedTarget;
-  constraints?: {
-    maxRedirects: number;
-    allowPrivate: boolean;
-    /** The adapter must connect only to `target.addresses`, not re-resolve. */
-    pinAddresses: boolean;
-  };
-}
-
 /**
  * A tool target after syntax canonicalization and (for hostnames) trusted DNS
  * resolution. `addresses` are the pinned A/AAAA results the sandbox must use;
  * `canonical` is the value checked against the run scope and the signed grant.
+ *
+ * This envelope is produced only by the trusted target resolver. Neither the
+ * model nor a task body may construct or modify it.
  */
 export interface ResolvedTarget {
   input: string;
@@ -68,10 +52,71 @@ export interface ResolvedTarget {
   allowPrivate: boolean;
 }
 
-export interface SandboxResult {
-  ok: boolean;
-  output: unknown;
+/**
+ * Fixed execution constraints attached to a sandbox step. They are chosen by
+ * code-owned operations, never by the model, and are re-validated at the
+ * executor boundary. Redirects are forbidden and the worker must connect only
+ * to the already-resolved `target.addresses`.
+ */
+export interface SandboxConstraints {
+  maxRedirects: number;
+  allowPrivate: boolean;
+  /** The adapter must connect only to `target.addresses`, not re-resolve. */
+  pinAddresses: boolean;
 }
+
+/**
+ * Request parameters for the single supported sandbox operation. The request
+ * deliberately carries no headers, proxy, Docker, shell or address-pinning
+ * options: those are worker-owned, and the target addresses come from the
+ * trusted `ResolvedTarget`.
+ */
+export interface HttpSnapshotRequest {
+  method: "GET";
+  timeoutMs: number;
+  maxResponseBytes: number;
+}
+
+/** Typed HTTP snapshot execution step passed to the sandbox provider. */
+export interface HttpSnapshotStep {
+  operation: "http.snapshot";
+  request: HttpSnapshotRequest;
+  target: ResolvedTarget;
+  constraints: SandboxConstraints;
+}
+
+/**
+ * Closed set of sandbox operations. Extend this union when a new code-owned
+ * operation is added; never widen it to accept arbitrary input.
+ */
+export type SandboxStep = HttpSnapshotStep;
+
+/**
+ * Worker response for a completed HTTP exchange. The body is intentionally not
+ * returned; only the selected headers and its size are exposed. `statusCode`
+ * is data, not an execution outcome: 4xx/5xx are successful snapshots.
+ */
+export interface HttpSnapshotResponse {
+  target: string;
+  statusCode: number;
+  headers: Record<string, string>;
+  bodySizeBytes: number;
+  durationMs: number;
+}
+
+/**
+ * Outcome of a sandbox step. HTTP status codes are never treated as
+ * infrastructure failures; only transport, policy and worker problems are.
+ * `reason` on failures is untrusted worker diagnostics and must not be
+ * rendered to the agent or a user.
+ */
+export type SandboxResult =
+  | { kind: "http_snapshot"; response: HttpSnapshotResponse }
+  | { kind: "policy_rejected"; reason: string }
+  | { kind: "network_error"; reason: string }
+  | { kind: "timeout"; reason: string }
+  | { kind: "worker_error"; reason: string }
+  | { kind: "invalid_response"; reason: string };
 
 export interface Violation {
   rule: string;
@@ -211,7 +256,12 @@ export interface TokenExchangeRequest {
  * asymmetric private signing key); the gateway and workers never do.
  */
 export interface TokenIssuer {
-  mintWorkloadToken(workload: string, scopes: readonly string[]): Promise<string>;
+  /** `workload` is derived by the STS from the authenticated credential. */
+  mintWorkloadToken(
+    workload: string,
+    scopes: readonly string[],
+    audiences?: readonly string[],
+  ): Promise<string>;
   mintRunToken(input: MintRunTokenInput): Promise<string>;
   exchangeRunToken(runToken: string, request: TokenExchangeRequest): Promise<string>;
 }

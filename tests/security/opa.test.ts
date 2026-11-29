@@ -87,6 +87,29 @@ describe("OPA policy engine + bundle", () => {
     ).toBe(false);
   });
 
+  it("allows knowledge.index only for the knowledge workload and owned resources", async () => {
+    const p = provider();
+    const index: AuthzResource = {
+      kind: "operation",
+      workload: "orchestrator",
+      agent: "knowledge",
+      user: "user:alice",
+      runId: "run-1",
+      requestedAction: "knowledge.index",
+      approvedActions: ["knowledge.index"],
+      resourceOwner: "user:alice",
+      requestedObject: "doc-1",
+    };
+    expect((await p.authorize("knowledge.index", index)).allowed).toBe(true);
+    expect((await p.authorize("knowledge.index", { ...index, agent: "recon" })).allowed).toBe(false);
+    expect(
+      (await p.authorize("knowledge.index", { ...index, approvedActions: ["knowledge.search"] })).allowed,
+    ).toBe(false);
+    expect(
+      (await p.authorize("knowledge.index", { ...index, resourceOwner: "user:bob" })).allowed,
+    ).toBe(false);
+  });
+
   it("fails closed when the OPA engine is unavailable", async () => {
     const p = createOpaAuthorizationProvider({ log, policyDir: "/definitely/not/a/real/dir", policyVersion: "1" });
     const d = await p.authorize("a2a:tasks/send", {

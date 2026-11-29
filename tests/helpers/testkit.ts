@@ -13,6 +13,7 @@ import type {
 } from "../../src/core/domain.js";
 import type {
   DocumentsRepository,
+  DocumentIsolation,
   FindingsRepository,
   ReportsRepository,
   RunsRepository,
@@ -56,9 +57,12 @@ import type {
   NetworkPolicyProvider,
   PolicyProvider,
   SandboxProvider,
+  SandboxResult,
+  SandboxStep,
   SecretProvider,
   Signature,
   TokenVerdict,
+  UserAuthProvider,
 } from "../../src/security/protocols.js";
 import { failClosedProviders, type FailClosedSecurityProviders } from "../../src/security/defaults.js";
 import { JwtTokenService, JwtVerifier } from "../../src/security/jwt-issuer.js";
@@ -142,6 +146,67 @@ export function hashVector(text: string, dim = 16): number[] {
   return vector.map((v) => v / norm);
 }
 
+/**
+ * Default API test user auth. It is deliberately separate from the workload
+ * `authn` provider: the gateway must never accept a workload token as a user
+ * token, even in tests.
+ */
+class TestUserAuthProvider implements UserAuthProvider {
+  async createToken(_principal: string, _scopes: readonly string[]): Promise<string> {
+    return "test-token";
+  }
+
+  async mintUserToken(_userId: string, _scopes: readonly string[]): Promise<string> {
+    return "test-token";
+  }
+
+  async verifyToken(token: string): Promise<TokenVerdict> {
+    if (token !== "test-token") return { valid: false, reason: "invalid user token" };
+    const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+    return {
+      valid: true,
+      principal: "tester",
+      scopes: [
+        "runs:create",
+        "runs:read",
+        "knowledge:read",
+        "knowledge:write",
+        "memory:search",
+        "memory:read",
+        "memory:insert",
+        "memory:update",
+        "memory:delete",
+      ],
+      context: {
+        userId: "tester",
+        runId: "",
+        scopeTargets: [],
+        permittedActions: [],
+        agent: "",
+        audience: ["api-gateway"],
+        correlationId: "",
+        issuedAt: new Date().toISOString(),
+        expiresAt,
+        nonce: "test-user-nonce",
+        caller: "",
+        scopes: [
+          "runs:create",
+          "runs:read",
+          "knowledge:read",
+          "knowledge:write",
+          "memory:search",
+          "memory:read",
+          "memory:insert",
+          "memory:update",
+          "memory:delete",
+        ],
+        algorithm: "HS256",
+        keyId: "test-user-key",
+      },
+    };
+  }
+}
+
 class TestAuthTokenProvider implements AuthTokenProvider {
   async createToken(_principal: string, _scopes: readonly string[]): Promise<string> {
     return "test-token";
@@ -205,9 +270,39 @@ export class TestTargetResolver implements TargetResolver {
   }
 }
 
+/** A schema-valid HTTP snapshot step for tests that only need a step value. */
+export function testSnapshotStep(overrides: Partial<SandboxStep> = {}): SandboxStep {
+  return {
+    operation: "http.snapshot",
+    request: { method: "GET", timeoutMs: 5_000, maxResponseBytes: 64 * 1024 },
+    target: {
+      input: "host-1",
+      canonical: "host-1",
+      host: "host-1",
+      addresses: ["93.184.216.34"],
+      allowPrivate: false,
+    },
+    constraints: { maxRedirects: 0, allowPrivate: false, pinAddresses: true },
+    ...overrides,
+  };
+}
+
 export class TestSandboxProvider implements SandboxProvider {
-  async run(step: { name: string; input: unknown }): Promise<{ ok: boolean; output: unknown }> {
-    return { ok: true, output: { step: step.name } };
+  /** Last dispatched step, for assertions on the sandbox contract. */
+  lastStep?: SandboxStep;
+
+  async run(step: SandboxStep): Promise<SandboxResult> {
+    this.lastStep = step;
+    return {
+      kind: "http_snapshot",
+      response: {
+        target: step.target.canonical,
+        statusCode: 200,
+        headers: { "content-type": "text/plain" },
+        bodySizeBytes: 0,
+        durationMs: 1,
+      },
+    };
   }
 }
 
@@ -255,6 +350,7 @@ export function testSecurity(log: Logger, overrides?: Partial<FailClosedSecurity
   return {
     ...base,
     authn: new TestAuthTokenProvider(),
+    userAuth: new TestUserAuthProvider(),
     authz: new AllowAllAuthorizationProvider(),
     embedding: new TestEmbeddingProvider(),
     ...overrides,
@@ -532,8 +628,26 @@ class FakeReportsRepository implements ReportsRepository {
 class FakeDocumentsRepository implements DocumentsRepository {
   readonly documents: DocumentRecord[] = [];
 
-  async get(docId: string): Promise<DocumentRecord | null> {
-    return this.documents.find((d) => d.docId === docId) ?? null;
+  async get(docId: string, isolation?: DocumentIsolation): Promise<DocumentRecord | null> {
+    const doc = this.documents.find((d) => d.docId === docId);
+    if (doc === undefined) return null;
+    if (isolation === undefined) return doc;
+    if (doc.ownerUserId === undefined || doc.ownerUserId === "") {
+      if (isolation.includeUnowned !== true) return null;
+    } else if (doc.ownerUserId !== isolation.ownerUserId) {
+      return null;
+    }
+    if (isolation.tenantId !== undefined && isolation.tenantId !== "") {
+      if ((doc.tenantId ?? "") !== isolation.tenantId) return null;
+    } else if ((doc.tenantId ?? "") !== "") {
+      return null;
+    }
+    if (isolation.runId !== undefined && isolation.runId !== "") {
+      if ((doc.runId ?? "") !== "" && doc.runId !== isolation.runId) return null;
+    } else if ((doc.runId ?? "") !== "") {
+      return null;
+    }
+    return doc;
   }
 
   async getByContentHash(contentHash: string): Promise<DocumentRecord | null> {
@@ -591,9 +705,27 @@ class FakeKnowledgeVectorStore implements KnowledgeVectorStore {
   async search(
     _queryVector: readonly number[],
     limit: number,
-    _filter?: VectorSearchFilter,
+    filter: VectorSearchFilter,
   ): Promise<readonly VectorHit[]> {
-    const docIds = [...new Set(this.chunks.map((c) => c.docId))];
+    const visible = this.chunks.filter((chunk) => {
+      if (chunk.ownerUserId === undefined || chunk.ownerUserId === "") {
+        if (filter.includeUnowned !== true) return false;
+      } else if (chunk.ownerUserId !== filter.ownerUserId) {
+        return false;
+      }
+      if (filter.tenantId !== undefined && filter.tenantId !== "") {
+        if ((chunk.tenantId ?? "") !== filter.tenantId) return false;
+      } else if ((chunk.tenantId ?? "") !== "") {
+        return false;
+      }
+      if (filter.runId !== undefined && filter.runId !== "") {
+        if ((chunk.runId ?? "") !== "" && chunk.runId !== filter.runId) return false;
+      } else if ((chunk.runId ?? "") !== "") {
+        return false;
+      }
+      return true;
+    });
+    const docIds = [...new Set(visible.map((c) => c.docId))];
     return docIds.slice(0, limit).map((docId) => ({ docId, score: 1 }));
   }
 }

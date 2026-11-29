@@ -1,6 +1,6 @@
 import express, { type Application, type NextFunction, type Request, type Response } from "express";
 import type { Logger } from "pino";
-import { AppError } from "../core/errors.js";
+import { AppError, UnauthenticatedError } from "../core/errors.js";
 import { newId } from "../core/ids.js";
 import type { Repositories } from "../db/repositories/build.js";
 import type { RunTokenMinter } from "../security/protocols.js";
@@ -55,9 +55,16 @@ export function createApp(deps: AppDeps): Application {
     }),
   );
 
-  // Everything below requires a valid user JWT (HS256) when user auth is
-  // configured, otherwise it fails closed.
-  const requireAuth = createRequireAuth(deps.security.userAuth ?? deps.security.authn);
+  // Everything below requires a dedicated HS256 user JWT. There is deliberately
+  // no fallback to the workload verifier: a workload/run JWT can never act as a
+  // human user's token. Missing user-auth configuration fails closed.
+  const userAuth = deps.security.userAuth;
+  const requireAuth =
+    userAuth !== undefined
+      ? createRequireAuth(userAuth)
+      : (_req: Request, _res: Response, next: NextFunction): void => {
+          next(new UnauthenticatedError("user authentication is not configured"));
+        };
   const api = express.Router();
   api.use(requireAuth);
 

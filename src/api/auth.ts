@@ -6,6 +6,8 @@ export interface PrincipalContext {
   principal: string;
   scopes: readonly string[];
   userId?: string;
+  /** Verified token expiry (used by long-running memory operations). */
+  expiresAt?: string;
 }
 
 export function readPrincipal(res: Response): PrincipalContext | undefined {
@@ -28,6 +30,7 @@ export function createRequireAuth(authn: AuthTokenProvider) {
       ...(verdict.context !== undefined
         ? { userId: verdict.context.userId !== "" ? verdict.context.userId : verdict.principal }
         : { userId: verdict.principal }),
+      ...(verdict.context?.expiresAt !== undefined ? { expiresAt: verdict.context.expiresAt } : {}),
     };
     next();
   };

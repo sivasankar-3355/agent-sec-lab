@@ -407,14 +407,18 @@ or policy logic. It must enforce:
 - **Cooperative timeout.** The broker rejects at the deadline and aborts the
   signal, but an operation that ignores the signal may finish in the
   background.
+- **Token expiry is enforced at the broker.** The verified token expiry is part
+  of `ToolActor`; execution is refused after it expires and the tool deadline
+  is capped by the remaining token lifetime.
 - **`network` and `sandbox` are user-owned and fail-closed by default.** Recon
   tool calls deny until those adapters are provided.
 - **No model-driven tool calling.** Tool names/args are code-selected. If one
   is added, it must route through `ToolBroker.execute` and cannot supply
   permissions or handlers.
-- **`knowledge.index` is not in `RUN_ACTIONS`.** The STS cannot issue it through
-  the normal run plan; the broker still enforces the grant if presented. This
-  is a pre-existing grant-policy limitation.
+- **`knowledge.index` grant scope.** `knowledge.index` is now part of
+  `RUN_ACTIONS` and remains restricted to `a2a:knowledge`; the orchestrator
+  still does not plan an index task automatically. The broker enforces the
+  grant if a knowledge task is dispatched.
 - **Target scope is host/URL based.** CIDR/wildcard/non-HTTP scope entries fail
   closed.
 - **Gateway API routes** (`/knowledge`, `/memory`, `/runs`) call the Memory
