@@ -28,6 +28,30 @@ const envSchema = z.object({
   OPA_POLICY_DIR: z.string().trim().min(1).default("policies"),
   // Policy bundle version directory (default: v1).
   OPA_POLICY_VERSION: z.string().trim().min(1).default("v1"),
+  // ---- Phase 7.4 sandbox: Docker worker + egress proxy ----
+  // unavailable = fail closed (sandbox_unavailable, no execution).
+  // docker      = DockerSandboxProvider; all settings below are then required.
+  SANDBOX_PROVIDER: z.enum(["unavailable", "docker"]).default("unavailable"),
+  // Fixed worker image from trusted configuration. Pin by digest in production.
+  SANDBOX_DOCKER_IMAGE: z.string().trim().default(""),
+  // Internal Docker network with no external route.
+  SANDBOX_DOCKER_NETWORK: z.string().trim().default("agent-sec-lab-dev_sandbox-worker-net"),
+  // Docker CLI path (the only Docker API client; never mounted into workers).
+  SANDBOX_DOCKER_BIN: z.string().trim().min(1).default("docker"),
+  // Egress proxy the worker is told to use. The worker also requires a signed grant.
+  SANDBOX_EGRESS_PROXY_URL: z.string().trim().default(""),
+  // Shared HMAC secret with the egress proxy (minimum 32 bytes).
+  SANDBOX_EGRESS_AUTH_SECRET: z.string().default(""),
+  SANDBOX_EGRESS_AUTH_TTL_MS: z.coerce.number().int().positive().max(60_000).default(30_000),
+  SANDBOX_CONTAINER_MEMORY_MB: z.coerce.number().int().positive().max(1_024).default(128),
+  SANDBOX_CONTAINER_CPUS: z.coerce.number().positive().max(4).default(0.5),
+  SANDBOX_CONTAINER_PIDS_LIMIT: z.coerce.number().int().positive().max(512).default(64),
+  // Startup/teardown allowance around the worker's own request deadline.
+  SANDBOX_CONTAINER_OVERHEAD_MS: z.coerce.number().int().nonnegative().max(10_000).default(5_000),
+  SANDBOX_WORKER_MAX_STDOUT_BYTES: z.coerce.number().int().positive().max(1_048_576).default(131_072),
+  SANDBOX_WORKER_MAX_STDERR_BYTES: z.coerce.number().int().positive().max(262_144).default(65_536),
+  // Containers older than this are removed at provider startup (crash leftovers).
+  SANDBOX_ORPHAN_MAX_AGE_MS: z.coerce.number().int().positive().max(86_400_000).default(900_000),
   // ---- Process/key separation ----
   // Optional explicit process role. The entrypoint also declares its role in
   // code; a mismatch fails startup. Accepted values: api, orchestrator, sts,

@@ -1,4 +1,4 @@
-.PHONY: install build typecheck lint test dev start compose-up compose-down
+.PHONY: install build typecheck lint test dev start compose-up compose-down sandbox-images
 
 install:
 	pnpm install
@@ -26,3 +26,10 @@ compose-up:
 
 compose-down:
 	docker compose -f deploy/compose.yaml down
+
+# Build the Worker + egress proxy images. Runtime isolation (read-only root,
+# --cap-drop ALL, no-new-privileges, limits, internal network) is applied by the
+# DockerSandboxProvider and deploy/compose.yaml, not baked into the images.
+sandbox-images:
+	docker build -f sandbox/http-worker/Dockerfile -t agent-sec-lab/http-snapshot-worker:0.1.0 .
+	docker build -f sandbox/egress-proxy/Dockerfile -t agent-sec-lab/egress-proxy:0.1.0 .

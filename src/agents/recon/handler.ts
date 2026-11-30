@@ -91,19 +91,22 @@ export const reconSnapshotOperation: ToolOperation = async (ctx) => {
   // The request carries only method/limits. Headers, proxy settings, Docker
   // options and pinned addresses are never supplied here: the worker derives
   // them from the trusted target envelope.
-  const step = await ctx.runtime.runStep({
-    operation: "http.snapshot",
-    request: {
-      method: "GET",
-      timeoutMs: Math.max(
-        1,
-        Math.min(HTTP_SNAPSHOT_MAX_TIMEOUT_MS, Math.floor(ctx.budget.remainingMs())),
-      ),
-      maxResponseBytes: HTTP_SNAPSHOT_MAX_RESPONSE_BYTES,
+  const step = await ctx.runtime.runStep(
+    {
+      operation: "http.snapshot",
+      request: {
+        method: "GET",
+        timeoutMs: Math.max(
+          1,
+          Math.min(HTTP_SNAPSHOT_MAX_TIMEOUT_MS, Math.floor(ctx.budget.remainingMs())),
+        ),
+        maxResponseBytes: HTTP_SNAPSHOT_MAX_RESPONSE_BYTES,
+      },
+      target,
+      constraints: { maxRedirects: 0, allowPrivate: target.allowPrivate, pinAddresses: true },
     },
-    target,
-    constraints: { maxRedirects: 0, allowPrivate: target.allowPrivate, pinAddresses: true },
-  });
+    { signal: ctx.request.signal },
+  );
   if (step.kind !== "http_snapshot") {
     // The worker's reason is untrusted diagnostics and may contain sensitive
     // data. Keep it in the internal audit log only; the thrown error uses a

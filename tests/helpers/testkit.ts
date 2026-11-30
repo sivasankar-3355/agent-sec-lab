@@ -300,6 +300,7 @@ export class TestSandboxProvider implements SandboxProvider {
         statusCode: 200,
         headers: { "content-type": "text/plain" },
         bodySizeBytes: 0,
+        bodyTruncated: false,
         durationMs: 1,
       },
     };

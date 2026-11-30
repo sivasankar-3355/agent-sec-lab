@@ -28,6 +28,7 @@ import type {
   Violation,
   SandboxStep,
   SandboxResult,
+  SandboxRunOptions,
   Completion,
 } from "./protocols.js";
 
@@ -38,7 +39,7 @@ class DenyAuthorizationProvider implements AuthorizationProvider {
 }
 
 class UnavailableSandboxProvider implements SandboxProvider {
-  async run(_step: SandboxStep): Promise<SandboxResult> {
+  async run(_step: SandboxStep, _options?: SandboxRunOptions): Promise<SandboxResult> {
     throw new SandboxUnavailableError();
   }
 }

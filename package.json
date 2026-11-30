@@ -9,7 +9,11 @@
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "build": "pnpm typecheck && tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p sandbox/http-worker/tsconfig.json && tsc -p sandbox/egress-proxy/tsconfig.json",
+    "worker:http-snapshot": "tsx sandbox/http-worker/src/index.ts",
+    "proxy:egress": "tsx sandbox/egress-proxy/src/index.ts",
+    "build:worker": "tsc -p sandbox/http-worker/tsconfig.build.json",
+    "build:proxy": "tsc -p sandbox/egress-proxy/tsconfig.build.json",
     "dev": "tsx watch src/api/main.ts",
     "dev:sts": "tsx watch src/sts/main.ts",
     "start": "node dist/api/main.js",

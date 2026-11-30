@@ -292,9 +292,12 @@ nothing runs unanchored, but never pretends a control exists.
 | Interface | Methods (async) | Used by | Fail-closed default |
 |---|---|---|---|
 | `AuthorizationProvider` | `authorize(action, ctx) -> Decision` | API, orchestrator before dispatch | `Deny` (403/abort) |
-| `SandboxProvider` | `run(step, timeout_s?) -> Result` | every recon / agent step execution | raises `SandboxUnavailable` |
+| `SandboxProvider` | `run(step, { signal? }) -> Result` | every recon / agent step execution | raises `SandboxUnavailable` |
 | `PolicyProvider` | `evaluate(target, action, rule_refs) -> Violations` | recon before executing a target | denies unlisted actions |
 | `NetworkPolicyProvider` | `assert_egress(target) -> Decision` | recon before touching a target | deny (no egress) |
+
+The Phase 7.4 Docker sandbox and egress-proxy implementation is documented in
+[sandbox-isolation.md](sandbox-isolation.md).
 | `SecretProvider` | `get(name) -> Secret` | runtime config, creds bootstrap | raises if missing |
 | `CryptoProvider` | `sign(data) -> sig; verify(data,sig,purpose) -> bool` | report integrity, event integrity | verify=False |
 | `EmbeddingProvider` | `embed(texts: string[]) -> number[][]` | knowledge ingest/search | raises `NotConfigured` |

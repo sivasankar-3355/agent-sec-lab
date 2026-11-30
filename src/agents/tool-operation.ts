@@ -5,6 +5,7 @@ import type {
   ModelProvider,
   PolicyProvider,
   SandboxResult,
+  SandboxRunOptions,
   SandboxStep,
 } from "../security/protocols.js";
 import type { ToolExecutionRequest } from "../security/tools/index.js";
@@ -30,7 +31,7 @@ export interface OperationBudget {
  * operation's authorization or validation logic.
  */
 export interface ToolRuntime {
-  runStep(step: SandboxStep): Promise<SandboxResult>;
+  runStep(step: SandboxStep, options?: SandboxRunOptions): Promise<SandboxResult>;
 }
 
 /**

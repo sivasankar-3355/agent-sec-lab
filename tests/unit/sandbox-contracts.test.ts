@@ -37,6 +37,7 @@ function validResult() {
       statusCode: 200,
       headers: { "content-type": "text/plain" },
       bodySizeBytes: 12,
+      bodyTruncated: false,
       durationMs: 34,
     },
   };
@@ -191,6 +192,20 @@ describe("sandbox HTTP snapshot contracts", () => {
       value.response.durationMs = durationMs;
       expect(httpSnapshotResponseSchema.safeParse(value.response).success).toBe(false);
     }
+  });
+
+  it("requires an explicit bodyTruncated flag", () => {
+    const truncated = validResult();
+    truncated.response.bodyTruncated = true;
+    expect(sandboxResultSchema.safeParse(truncated).success).toBe(true);
+
+    const missing = validResult() as { kind: string; response: Record<string, unknown> };
+    delete missing.response.bodyTruncated;
+    expect(sandboxResultSchema.safeParse(missing).success).toBe(false);
+    expect(
+      sandboxResultSchema.safeParse({ ...validResult(), response: { ...validResult().response, bodyTruncated: "yes" } })
+        .success,
+    ).toBe(false);
   });
 
   it("rejects unselected or non-string response headers", () => {

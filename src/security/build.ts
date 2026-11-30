@@ -7,6 +7,12 @@ import { UserAuthService } from "./user-jwt.js";
 import { createOpaAuthorizationProvider } from "./opa/provider.js";
 import { EnvSecretProvider, secretNamesForRole } from "./secrets.js";
 import { parseProcessRole, type ProcessRole } from "./roles.js";
+import {
+  DockerSandboxProvider,
+  SpawnDockerRunner,
+  dockerSandboxConfigFrom,
+  isDigestPinnedImage,
+} from "./sandbox/docker-provider.js";
 
 /** Resolve a PEM from inline text or a `file:`-prefixed path. */
 export function resolvePem(value: string): string | undefined {
@@ -121,6 +127,24 @@ export function buildSecurityProviders(
     policyVersion: config.OPA_POLICY_VERSION,
     opaUrl: config.OPA_URL,
   });
+
+  // The Docker sandbox is opt-in and validated here so a misconfigured
+  // provider fails startup instead of silently falling back to local
+  // execution. When unset, the fail-closed UnavailableSandboxProvider remains.
+  if (config.SANDBOX_PROVIDER === "docker") {
+    const sandboxConfig = dockerSandboxConfigFrom(config);
+    if (!isDigestPinnedImage(sandboxConfig.image)) {
+      log.warn(
+        { image: sandboxConfig.image },
+        "sandbox worker image is not digest-pinned; pin image@sha256:<digest> for reproducibility",
+      );
+    }
+    providers.sandbox = new DockerSandboxProvider(
+      sandboxConfig,
+      new SpawnDockerRunner(sandboxConfig.binPath),
+      log,
+    );
+  }
 
   // User authentication is built only in the gateway role. It uses HS256 with
   // a dedicated symmetric secret and can never verify a workload token.

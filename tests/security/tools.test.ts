@@ -758,6 +758,7 @@ describe("Phase-5 tool registry and broker", () => {
             statusCode: 200,
             headers: {},
             bodySizeBytes: 4_096,
+            bodyTruncated: false,
             durationMs: 5,
           },
         };
@@ -779,12 +780,47 @@ describe("Phase-5 tool registry and broker", () => {
             statusCode: 200,
             headers: {},
             bodySizeBytes: 0,
+            bodyTruncated: false,
             durationMs: 1,
           },
         };
       },
     }).runStep(testSnapshotStep());
     expect(wrongTarget).toMatchObject({ kind: "invalid_response" });
+  });
+
+  it("propagates cancellation to the sandbox provider and fails the step", async () => {
+    const controller = new AbortController();
+    let observed: AbortSignal | undefined;
+    const executor = new LocalToolExecutor(agentToolCatalog, {
+      audit: new TestAuditProvider(),
+      policy: new TestPolicyProvider(),
+      model: new TestModelProvider(),
+      crypto: new TestCryptoProvider(),
+      repos: new FakeRepositories(),
+      sandbox: {
+        async run(step, options) {
+          observed = options?.signal;
+          controller.abort();
+          return {
+            kind: "http_snapshot",
+            response: {
+              target: step.target.canonical,
+              statusCode: 200,
+              headers: {},
+              bodySizeBytes: 0,
+              bodyTruncated: false,
+              durationMs: 1,
+            },
+          };
+        },
+      },
+    });
+
+    await expect(
+      executor.runStep(testSnapshotStep(), undefined, { signal: controller.signal }),
+    ).rejects.toMatchObject({ code: "cancelled", status: 499 });
+    expect(observed).toBe(controller.signal);
   });
 
   it("maps sandbox failures to safe codes and logs worker detail internally", async () => {

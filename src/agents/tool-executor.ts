@@ -7,12 +7,14 @@ import type {
   ResolvedTarget,
   SandboxProvider,
   SandboxResult,
+  SandboxRunOptions,
   SandboxStep,
 } from "../security/protocols.js";
 import type { ToolExecutionRequest, ToolExecutor } from "../security/tools/index.js";
 import { isDisallowedIp } from "../security/tools/index.js";
 import { parseSandboxResult, sandboxStepSchema } from "../security/sandbox/contracts.js";
 import { BudgetExceededError, type RunGovernor } from "../core/resilience/index.js";
+import { throwIfAborted } from "../core/resilience/abort.js";
 import type { Repositories } from "../db/repositories/build.js";
 import type { MemoryService } from "./memory.js";
 import type { ToolCatalog } from "./tool-catalog.js";
@@ -40,7 +42,7 @@ export interface LocalToolExecutorDeps {
  * sandboxed executor can implement the same `ToolExecutor` interface without
  * changing broker authorization or argument validation.
  */
-export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
+export class LocalToolExecutor implements ToolExecutor {
   readonly kind = "local" as const;
 
   constructor(
@@ -64,7 +66,7 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
     this.catalog.registry.requireForAgent(request.tool, request.actor.agent);
     const definition = this.catalog.get(request.tool);
     const runtime: ToolRuntime = {
-      runStep: (step) => this.runStep(step, request.target),
+      runStep: (step, options) => this.runStep(step, request.target, options),
     };
     const governor = this.deps.governor;
     const budget: OperationBudget = {
@@ -118,7 +120,12 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
    * When `expectedTarget` is supplied, the operation cannot substitute a
    * different (even public) target for the one the broker authorized.
    */
-  async runStep(step: SandboxStep, expectedTarget?: ResolvedTarget): Promise<SandboxResult> {
+  async runStep(
+    step: SandboxStep,
+    expectedTarget?: ResolvedTarget,
+    options: SandboxRunOptions = {},
+  ): Promise<SandboxResult> {
+    throwIfAborted(options.signal);
     if (!sandboxStepSchema.safeParse(step).success) {
       throw new AppError("tool_target_denied", "invalid sandbox step", 403);
     }
@@ -143,7 +150,8 @@ export class LocalToolExecutor implements ToolExecutor, ToolRuntime {
       }
     }
     // The provider may be a separate process: never trust its JSON shape.
-    const result = parseSandboxResult(await this.deps.sandbox.run(step));
+    const result = parseSandboxResult(await this.deps.sandbox.run(step, options));
+    throwIfAborted(options.signal);
     if (result.kind === "http_snapshot") {
       if (result.response.target !== step.target.canonical) {
         return {

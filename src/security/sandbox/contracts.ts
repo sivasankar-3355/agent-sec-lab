@@ -126,7 +126,8 @@ export const sandboxStepSchema = httpSnapshotStepSchema;
 /**
  * A completed HTTP exchange. The body is never returned; only allowlisted
  * headers and its size are exposed. `statusCode` is data, not an execution
- * outcome: 4xx/5xx are successful snapshots.
+ * outcome: 4xx/5xx are successful snapshots. `bodyTruncated` is required so a
+ * caller can tell a complete body from one cut off at `maxResponseBytes`.
  */
 export const httpSnapshotResponseSchema: z.ZodType<HttpSnapshotResponse> = z
   .object({
@@ -137,6 +138,7 @@ export const httpSnapshotResponseSchema: z.ZodType<HttpSnapshotResponse> = z
       z.string().max(HTTP_SNAPSHOT_MAX_HEADER_VALUE_CHARS),
     ),
     bodySizeBytes: z.number().int().nonnegative().max(HTTP_SNAPSHOT_MAX_RESPONSE_BYTES),
+    bodyTruncated: z.boolean(),
     durationMs: z.number().int().nonnegative().max(HTTP_SNAPSHOT_MAX_DURATION_MS),
   })
   .strict()

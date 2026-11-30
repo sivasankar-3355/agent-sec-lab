@@ -1,3 +1,24 @@
+# Local development infrastructure for agent-sec-lab.
+#
+# Sandbox network topology (Phase 7.4):
+#
+#   worker containers (created dynamically by DockerSandboxProvider)
+#        └── sandbox-worker-net   (internal: true; no external route)
+#                 └── sandbox-egress-proxy
+#                          └── sandbox-egress-net (bridge; the only egress path)
+#
+# The worker is NOT a compose service: the trusted provider creates one
+# short-lived container per execution with `--network <project>_sandbox-worker-net`.
+# The provider process must therefore be able to reach the Docker Engine (for
+# example by running on the host, or in a trusted container with
+# /var/run/docker.sock). The Docker socket must never be mounted into a worker
+# container.
+#
+# Docker Compose cannot itself create per-execution worker containers or enforce
+# per-execution destination authorization. The signed egress grant and the
+# CONNECT proxy are enforced by code (src/security/sandbox/egress-auth.ts and
+# sandbox/egress-proxy), not by this file. See docs/sandbox-isolation.md.
+
 name: agent-sec-lab-dev
 
 services:
@@ -40,6 +61,44 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # The only component with an external network path. It joins the internal
+  # worker network and the outbound bridge, publishes no ports, has no
+  # administration endpoint, and authenticates every CONNECT with a signed,
+  # single-use, per-execution grant.
+  sandbox-egress-proxy:
+    build:
+      context: ..
+      dockerfile: sandbox/egress-proxy/Dockerfile
+    image: agent-sec-lab/egress-proxy:0.1.0
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    environment:
+      SANDBOX_EGRESS_AUTH_SECRET: ${SANDBOX_EGRESS_AUTH_SECRET:?set a 32+ byte secret shared with the sandbox provider}
+      EGRESS_PROXY_HOST: 0.0.0.0
+      EGRESS_PROXY_PORT: "3128"
+      EGRESS_PROXY_CONNECT_TIMEOUT_MS: "10000"
+      EGRESS_PROXY_MAX_TUNNEL_MS: "20000"
+      EGRESS_PROXY_MAX_CONNECTIONS: "128"
+    expose:
+      - "3128"
+    networks:
+      - sandbox-worker-net
+      - sandbox-egress-net
+
+networks:
+  # No gateway and no external route. Only the proxy and the short-lived worker
+  # containers are attached.
+  sandbox-worker-net:
+    internal: true
+  # Normal bridge network with the host's outbound path. Never attach workers.
+  sandbox-egress-net: {}
 
 volumes:
   mongo-data:

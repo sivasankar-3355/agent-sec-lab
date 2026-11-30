@@ -95,12 +95,17 @@ export type SandboxStep = HttpSnapshotStep;
  * Worker response for a completed HTTP exchange. The body is intentionally not
  * returned; only the selected headers and its size are exposed. `statusCode`
  * is data, not an execution outcome: 4xx/5xx are successful snapshots.
+ * `bodyTruncated` distinguishes a complete body from one the worker stopped
+ * reading at `request.maxResponseBytes`.
  */
 export interface HttpSnapshotResponse {
   target: string;
   statusCode: number;
   headers: Record<string, string>;
+  /** Body bytes the worker read, never more than the requested limit. */
   bodySizeBytes: number;
+  /** True when the response body continued past the configured size limit. */
+  bodyTruncated: boolean;
   durationMs: number;
 }
 
@@ -160,8 +165,13 @@ export interface AuthorizationProvider {
   authorize(action: string, resource: AuthzResource): Promise<Decision>;
 }
 
+/** Cooperative cancellation for a sandbox execution. */
+export interface SandboxRunOptions {
+  signal?: AbortSignal;
+}
+
 export interface SandboxProvider {
-  run(step: SandboxStep): Promise<SandboxResult>;
+  run(step: SandboxStep, options?: SandboxRunOptions): Promise<SandboxResult>;
 }
 
 export interface PolicyProvider {

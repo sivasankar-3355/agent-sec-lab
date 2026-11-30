@@ -1,0 +1,14 @@
+node_modules
+dist
+dist-worker
+dist-egress
+coverage
+.git
+.github
+.env
+.env.*
+!.env.example
+docs
+tests
+*.log
+.DS_Store
