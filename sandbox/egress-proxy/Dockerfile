@@ -12,9 +12,13 @@
 # no administration endpoint.
 
 ARG NODE_IMAGE=node:22.20.0-alpine3.21
+ARG PNPM_VERSION=12.21.0
 
 FROM ${NODE_IMAGE} AS build
-RUN corepack enable
+ARG PNPM_VERSION
+# Corepack in this Node image cannot activate pnpm 12.21.0 (the package layout
+# it expects is absent), so install the same pinned pnpm version explicitly.
+RUN npm install -g "pnpm@${PNPM_VERSION}" --no-fund --no-audit
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./

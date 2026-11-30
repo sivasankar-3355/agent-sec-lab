@@ -1,4 +1,4 @@
-.PHONY: install build typecheck lint test dev start compose-up compose-down sandbox-images
+.PHONY: install build typecheck lint test dev start compose-up compose-down sandbox-images sandbox-seccomp-check
 
 install:
 	pnpm install
@@ -33,3 +33,10 @@ compose-down:
 sandbox-images:
 	docker build -f sandbox/http-worker/Dockerfile -t agent-sec-lab/http-snapshot-worker:0.1.0 .
 	docker build -f sandbox/egress-proxy/Dockerfile -t agent-sec-lab/egress-proxy:0.1.0 .
+
+# Verify the checked-in seccomp profile matches its generator and passes the
+# structural tests. Live Docker checks are documented in
+# sandbox/http-worker/seccomp/README.md.
+sandbox-seccomp-check:
+	node sandbox/http-worker/seccomp/generate.mjs --check
+	pnpm exec vitest run tests/unit/seccomp-profile.test.ts

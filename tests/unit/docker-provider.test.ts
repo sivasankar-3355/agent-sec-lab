@@ -1,6 +1,7 @@
-import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../../src/core/config.js";
 import { NotConfiguredError } from "../../src/core/errors.js";
@@ -22,6 +23,9 @@ import { verifyEgressGrant } from "../../src/security/sandbox/egress-auth.js";
 import type { HttpSnapshotStep } from "../../src/security/protocols.js";
 
 const SECRET = "d".repeat(40);
+const seccompProfile = fileURLToPath(
+  new URL("../../sandbox/http-worker/seccomp/worker-seccomp.json", import.meta.url),
+);
 
 const config: DockerSandboxProviderConfig = {
   image: "agent-sec-lab/http-snapshot-worker:test",
@@ -37,6 +41,7 @@ const config: DockerSandboxProviderConfig = {
   maxStderrBytes: 65_536,
   orphanMaxAgeMs: 900_000,
   binPath: "docker",
+  seccompProfile,
 };
 
 function step(): HttpSnapshotStep {
@@ -164,6 +169,8 @@ describe("DockerSandboxProvider", () => {
       "ALL",
       "--security-opt",
       "no-new-privileges:true",
+      "--security-opt",
+      `seccomp=${seccompProfile}`,
       "--pids-limit",
       "64",
       "--memory",
@@ -180,6 +187,11 @@ describe("DockerSandboxProvider", () => {
     expect(spec.args).not.toContain("--network=host");
     expect(spec.args.join(" ")).not.toContain("docker.sock");
     expect(spec.args.join(" ")).not.toContain("-v");
+    // The worker-specific profile is applied, not Docker's default and never
+    // seccomp=unconfined. The path is absolute and comes from trusted config.
+    expect(spec.args).toContain(`seccomp=${seccompProfile}`);
+    expect(spec.args.join(" ")).not.toContain("seccomp=unconfined");
+    expect(seccompProfile.startsWith("/")).toBe(true);
 
     expect(spec.stdin).toBe(JSON.stringify(value));
     expect(spec.env.SANDBOX_EGRESS_PROXY).toBe(config.proxyUrl);
@@ -433,12 +445,48 @@ describe("DockerSandboxProvider", () => {
       { pidsLimit: 1 },
       { maxStdoutBytes: 10 },
       { binPath: "" },
+      { seccompProfile: "" },
     ]) {
       expect(() => new DockerSandboxProvider({ ...config, ...override }, new FakeRunner(dockerHandler(result())))).toThrow(
         NotConfiguredError,
       );
     }
     expect(() => validateDockerSandboxConfig(config)).not.toThrow();
+  });
+
+  it("fails closed when the seccomp profile is missing, invalid or permissive", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentslab-seccomp-profile-"));
+    try {
+      const runner = new FakeRunner(dockerHandler(result({ stdout: snapshotStdout() })));
+      expect(
+        () =>
+          new DockerSandboxProvider(
+            { ...config, seccompProfile: join(root, "missing.json") },
+            runner,
+          ),
+      ).toThrow(NotConfiguredError);
+
+      const invalid = join(root, "invalid.json");
+      await writeFile(invalid, "{ not json");
+      expect(() => new DockerSandboxProvider({ ...config, seccompProfile: invalid }, runner)).toThrow(
+        NotConfiguredError,
+      );
+
+      const permissive = join(root, "permissive.json");
+      const profile = JSON.parse(await readFile(seccompProfile, "utf8")) as Record<string, unknown>;
+      await writeFile(
+        permissive,
+        JSON.stringify({ ...profile, defaultAction: "SCMP_ACT_ALLOW" }),
+      );
+      expect(
+        () => new DockerSandboxProvider({ ...config, seccompProfile: permissive }, runner),
+      ).toThrow(/defaultAction/);
+
+      // None of the failures may start a container.
+      expect(runner.specs).toHaveLength(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("detects digest-pinned images", () => {
@@ -586,6 +634,7 @@ describe("Docker sandbox configuration wiring", () => {
     SANDBOX_DOCKER_IMAGE: "agent-sec-lab/http-snapshot-worker:test",
     SANDBOX_EGRESS_PROXY_URL: "http://sandbox-egress-proxy:3128",
     SANDBOX_EGRESS_AUTH_SECRET: SECRET,
+    SANDBOX_SECCOMP_PROFILE: seccompProfile,
   };
   const log = createLogger("error");
 
@@ -593,8 +642,17 @@ describe("Docker sandbox configuration wiring", () => {
     const config = loadConfig(env);
     expect(config.SANDBOX_PROVIDER).toBe("docker");
     expect(dockerSandboxConfigFrom(config).image).toBe(env.SANDBOX_DOCKER_IMAGE);
+    expect(dockerSandboxConfigFrom(config).seccompProfile).toBe(seccompProfile);
     const providers = buildSecurityProviders(config, log, "worker", env);
     expect(providers.sandbox).toBeInstanceOf(DockerSandboxProvider);
+  });
+
+  it("fails startup when the configured seccomp profile cannot be loaded", () => {
+    const missing = loadConfig({
+      ...env,
+      SANDBOX_SECCOMP_PROFILE: join(tmpdir(), "agentslab-missing-seccomp-profile.json"),
+    });
+    expect(() => buildSecurityProviders(missing, log, "worker", env)).toThrow(NotConfiguredError);
   });
 
   it("fails startup instead of falling back when required settings are missing", () => {

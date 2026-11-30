@@ -50,6 +50,7 @@ worker request body.
 | Read-only root filesystem | Provider `--read-only`; compose `read_only: true` | The application filesystem cannot be modified at runtime. |
 | No Linux capabilities | Provider `--cap-drop ALL`; compose `cap_drop: [ALL]` | Removes `NET_RAW`, `CHOWN`, etc. |
 | No privilege escalation | `--security-opt no-new-privileges:true` | setuid binaries cannot elevate. |
+| Worker-specific seccomp | Provider `--security-opt seccomp=<trusted path>`; profile loaded/validated at startup | Default-deny syscall filter derived from the Docker 28.4.0 Moby baseline; see [sandbox/http-worker/seccomp/README.md](../sandbox/http-worker/seccomp/README.md). |
 | No TTY | Provider uses `--interactive`, never `-t` | Keeps stdout/stderr framing separate and avoids terminal injection. |
 | PID limit | `--pids-limit 64` | Limits fork bombs and runaway child processes. |
 | Memory limit + no swap | `--memory 128m --memory-swap 128m` | Bounds worker memory; swap is disabled. |
@@ -174,6 +175,7 @@ connects only to the proxy, and the proxy connects only to signed IPs.
 | Docker CLI unavailable | `worker_error`; no local fallback |
 | Worker image missing or unpullable | `worker_error` before container start (`--pull never`) |
 | Worker network missing or not `internal` | `worker_error` before container start |
+| Seccomp profile missing, invalid or permissive | Startup fails with `NotConfiguredError`; no container starts |
 | Container creation/start failure | `worker_error` |
 | Proxy unavailable | Worker returns `network_error` |
 | Missing/invalid/expired/tampered grant | Proxy rejects; worker returns `policy_rejected` |
@@ -209,6 +211,7 @@ export SANDBOX_PROVIDER=docker
 export SANDBOX_DOCKER_IMAGE=agent-sec-lab/http-snapshot-worker:0.1.0
 export SANDBOX_DOCKER_NETWORK=agent-sec-lab-dev_sandbox-worker-net
 export SANDBOX_EGRESS_PROXY_URL=http://sandbox-egress-proxy:3128
+export SANDBOX_SECCOMP_PROFILE="$PWD/sandbox/http-worker/seccomp/worker-seccomp.json"
 # SANDBOX_EGRESS_AUTH_SECRET must be the same value as step 2.
 
 # 5. Start the recon worker in this shell (it declares the "worker" role).
@@ -249,6 +252,14 @@ provider are swept at startup based on `SANDBOX_ORPHAN_MAX_AGE_MS`.
 - **No egress content inspection.** Allowed destinations are reached over
   end-to-end TLS; the target may return malicious content. The worker still
   filters response headers and never returns the body.
+- **Seccomp is one layer, not destination policy.** The worker profile denies
+  unused syscall families and restricts `socket` domains, but it cannot inspect
+  paths or connect addresses. `--cap-drop ALL`, the read-only root, the internal
+  network and the signed egress proxy remain separate controls. See
+  [the seccomp README](../sandbox/http-worker/seccomp/README.md) for the exact
+  removals, tini/musl exceptions and limitations.
+- **The worker profile is 64-bit amd64/arm64 only.** Other architectures need
+  their own reviewed profile and baseline.
 - **Application-level pinning, not firewall-level.** The proxy connects only to
   signed IPs, but host firewall rules and Docker daemon hardening remain part of
   the deployment. A compromised Docker daemon or host defeats these controls.
@@ -285,10 +296,12 @@ docker inspect <container>
 
 # Verify isolation settings
 docker inspect <container> \
-  --format '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.NetworkMode}}'
+  --format '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.NetworkMode}} {{.HostConfig.SecurityOpt}}'
 ```
 
-Expected: `false true [ALL] <project>_sandbox-worker-net`.
+Expected: `false true [ALL] <project>_sandbox-worker-net [no-new-privileges:true seccomp=<inline JSON>]`.
+`Seccomp: 2` in `/proc/1/status` only proves a filter is active; check
+`HostConfig.SecurityOpt` for the worker-specific profile marker.
 
 ## 10. Troubleshooting
 
@@ -301,3 +314,5 @@ Expected: `false true [ALL] <project>_sandbox-worker-net`.
 | Timeout | Worker/proxy deadline or target stall | Provider log `sandbox worker timed out` |
 | Orphaned containers | Provider crash | `docker ps --filter label=agentslab.sandbox=true`; restart provider to sweep |
 | Worker cannot resolve the proxy | Network attachment wrong | `docker inspect` worker `NetworkSettings.Networks` |
+| `EPERM`/`ENOSYS` in worker stderr | A syscall was denied by the worker profile or tini/libc needs one that was removed | Reproduce under `strace` in a separate diagnostic container; see the seccomp README troubleshooting section |
+| Provider startup fails with `sandbox seccomp profile invalid` | `SANDBOX_SECCOMP_PROFILE` missing/invalid/permissive | Run `node sandbox/http-worker/seccomp/generate.mjs --check`; fix the path/profile |

@@ -308,8 +308,10 @@ The Phase 7.4 Docker sandbox and egress-proxy implementation is documented in
 Integration points (where roadmaps plug in, decided by security engineering, not here):
 
 - **AI Agent Security / Sandboxing / Linux / Container / K8s runtime**: `SandboxProvider`,
-  `NetworkPolicyProvider` adapters → gVisor/seccomp/NetworkPolicy-backed later; every recon
-  or agent step executes only inside the sandbox.
+  `NetworkPolicyProvider` adapters → Docker worker + custom default-deny seccomp profile +
+  CONNECT-only egress proxy (Phase 7.4); every recon or agent step executes only inside the
+  sandbox. Summary in [sandbox-isolation.md](sandbox-isolation.md) and
+  [../sandbox/http-worker/seccomp/README.md](../sandbox/http-worker/seccomp/README.md).
 - **Agent-to-agent transport security**: separate from external API auth. mutual auth/TLS
   between agent endpoints is an `AuthTokenProvider`/mTLS adapter on the A2A layer; the app
   treats agent links as untrusted until a control is wired (no open-internal-network

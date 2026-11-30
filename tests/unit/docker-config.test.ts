@@ -68,6 +68,20 @@ describe("HTTP worker image", () => {
     expect(workerDockerfile.toLowerCase()).toContain("one-shot");
     expect(workerDockerfile).not.toMatch(/^HEALTHCHECK/m);
   });
+
+  it("pins pnpm explicitly instead of relying on a broken corepack shim", () => {
+    for (const dockerfile of [workerDockerfile, proxyDockerfile]) {
+      expect(dockerfile).toContain("ARG PNPM_VERSION=12.21.0");
+      expect(dockerfile).toContain('npm install -g "pnpm@${PNPM_VERSION}"');
+      expect(dockerfile).not.toContain("corepack enable");
+    }
+  });
+
+  it("never disables seccomp in the checked-in configuration", () => {
+    expect(workerDockerfile).not.toContain("seccomp=unconfined");
+    expect(proxyDockerfile).not.toContain("seccomp=unconfined");
+    expect(compose).not.toContain("seccomp=unconfined");
+  });
 });
 
 describe("egress proxy image", () => {

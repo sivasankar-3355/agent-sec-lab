@@ -190,10 +190,26 @@ exceeded.
 - Multi-stage build; runtime includes only compiled output, `zod` and Node.
 - Runs as uid/gid `10001`, no shell-based entrypoint.
 - The provider adds `--read-only`, `--cap-drop ALL`,
-  `--security-opt no-new-privileges:true`, memory/CPU/PID limits, `--ipc none`,
-  no volumes, no Docker socket and `--pull never`.
+  `--security-opt no-new-privileges:true`,
+  `--security-opt seccomp=<trusted worker profile>`, memory/CPU/PID limits,
+  `--ipc none`, no volumes, no Docker socket and `--pull never`.
 - One-shot: no `HEALTHCHECK`; the provider enforces the deadline and removes
   the container.
+
+## Seccomp
+
+The worker runs under a custom, default-deny seccomp profile:
+`sandbox/http-worker/seccomp/worker-seccomp.json`. It is derived from the
+Docker 28.4.0 Moby baseline, removes unused syscall families, and restricts
+`socket` domains to AF_UNIX/AF_INET/AF_INET6. `socket` and `connect` remain
+available because destination policy is enforced by the egress proxy, not
+seccomp.
+
+The profile is loaded and validated at provider startup (fail closed) and is
+passed to Docker as `--security-opt seccomp=<absolute path>`. It is not baked
+into this image. See
+[seccomp/README.md](seccomp/README.md) for the baseline, removals, tini/musl
+exceptions, live test procedure and limitations.
 
 ## Security limitations
 

@@ -15,6 +15,7 @@ import type {
 } from "../protocols.js";
 import { parseSandboxResult, sandboxStepSchema } from "./contracts.js";
 import { mintEgressGrant, normalizeEgressHost } from "./egress-auth.js";
+import { loadSeccompProfile, type LoadedSeccompProfile } from "./seccomp-profile.js";
 import { redactSecrets } from "../tools/output.js";
 
 /**
@@ -58,6 +59,12 @@ export interface DockerSandboxProviderConfig {
   orphanMaxAgeMs: number;
   /** Docker CLI binary path. Fixed by trusted configuration. */
   binPath: string;
+  /**
+   * Worker-specific seccomp profile path from trusted configuration. The
+   * provider reads and validates it at construction, then passes the absolute
+   * path to the Docker CLI. It is never derived from a step or tool request.
+   */
+  seccompProfile: string;
 }
 
 export interface DockerRunSpec {
@@ -148,6 +155,14 @@ export function validateDockerSandboxConfig(config: DockerSandboxProviderConfig)
   if (config.binPath.trim().length === 0 || /[\u0000\r\n]/.test(config.binPath)) {
     invalid("SANDBOX_DOCKER_BIN");
   }
+  if (
+    typeof config.seccompProfile !== "string" ||
+    config.seccompProfile.trim().length === 0 ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000\r\n]/.test(config.seccompProfile)
+  ) {
+    invalid("SANDBOX_SECCOMP_PROFILE");
+  }
 }
 
 export function dockerSandboxConfigFrom(config: Config): DockerSandboxProviderConfig {
@@ -165,6 +180,7 @@ export function dockerSandboxConfigFrom(config: Config): DockerSandboxProviderCo
     maxStderrBytes: config.SANDBOX_WORKER_MAX_STDERR_BYTES,
     orphanMaxAgeMs: config.SANDBOX_ORPHAN_MAX_AGE_MS,
     binPath: config.SANDBOX_DOCKER_BIN,
+    seccompProfile: config.SANDBOX_SECCOMP_PROFILE,
   };
 }
 
@@ -345,6 +361,7 @@ export class DockerSandboxProvider implements SandboxProvider {
   private networkVerifiedAt: number | undefined;
   private networkCheck: Promise<boolean> | undefined;
   private orphanSweep: Promise<void> | undefined;
+  private readonly seccomp: LoadedSeccompProfile;
 
   constructor(
     private readonly config: DockerSandboxProviderConfig,
@@ -352,6 +369,13 @@ export class DockerSandboxProvider implements SandboxProvider {
     private readonly log?: Logger,
   ) {
     validateDockerSandboxConfig(config);
+    // Fail closed at startup: a missing, malformed or permissive profile must
+    // never silently degrade to Docker's default profile or seccomp=unconfined.
+    this.seccomp = loadSeccompProfile(config.seccompProfile);
+    this.log?.info(
+      { path: this.seccomp.path, sha256: this.seccomp.sha256 },
+      "sandbox seccomp profile loaded",
+    );
   }
 
   async run(step: SandboxStep, options: SandboxRunOptions = {}): Promise<SandboxResult> {
@@ -511,6 +535,11 @@ export class DockerSandboxProvider implements SandboxProvider {
       "ALL",
       "--security-opt",
       "no-new-privileges:true",
+      // Absolute path from trusted config. The Docker CLI reads the file
+      // client-side and sends the compacted JSON to the daemon, so this works
+      // with Docker Desktop's VM-based daemon as well as a local daemon.
+      "--security-opt",
+      `seccomp=${this.seccomp.path}`,
       "--pids-limit",
       String(this.config.pidsLimit),
       "--memory",

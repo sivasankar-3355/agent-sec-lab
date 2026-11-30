@@ -38,6 +38,14 @@ const envSchema = z.object({
   SANDBOX_DOCKER_NETWORK: z.string().trim().default("agent-sec-lab-dev_sandbox-worker-net"),
   // Docker CLI path (the only Docker API client; never mounted into workers).
   SANDBOX_DOCKER_BIN: z.string().trim().min(1).default("docker"),
+  // Worker-specific seccomp profile applied by the provider on every run.
+  // Relative paths are resolved from the provider process working directory.
+  // Missing, invalid or permissive profiles fail startup.
+  SANDBOX_SECCOMP_PROFILE: z
+    .string()
+    .trim()
+    .min(1)
+    .default("sandbox/http-worker/seccomp/worker-seccomp.json"),
   // Egress proxy the worker is told to use. The worker also requires a signed grant.
   SANDBOX_EGRESS_PROXY_URL: z.string().trim().default(""),
   // Shared HMAC secret with the egress proxy (minimum 32 bytes).
