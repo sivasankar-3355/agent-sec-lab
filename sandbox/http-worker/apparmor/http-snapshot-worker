@@ -1,0 +1,198 @@
+# AppArmor profile for the AgentSecLab HTTP Snapshot Worker.
+#
+# Load this profile on the Docker host before starting the provider:
+#
+#   sudo apparmor_parser -r -W sandbox/http-worker/apparmor/http-snapshot-worker
+#
+# A profile without the `complain` flag is loaded in enforce mode. Verify with:
+#
+#   sudo aa-status | grep http-snapshot-worker
+#
+# The profile is deliberately self-contained: it does not include
+# <abstractions/base>, because that abstraction grants broad read access to
+# /usr, locale data and several /proc and /sys files. Every permission below is
+# justified by a trace of the actual worker image (see README.md).
+#
+# AppArmor cannot filter network destinations. Docker's internal worker network
+# and the CONNECT-only egress proxy remain the network controls.
+
+#include <tunables/global>
+
+profile http-snapshot-worker flags=(attach_disconnected,mediate_deleted) {
+  # ------------------------------------------------------------------
+  # Capabilities
+  #
+  # Docker runs the worker with --cap-drop ALL. This explicit deny keeps the
+  # capability set empty even if the profile is later combined with a broader
+  # container configuration.
+  # ------------------------------------------------------------------
+  deny capability,
+
+  # ------------------------------------------------------------------
+  # Network
+  #
+  # The worker only needs:
+  #   - TCP to the egress proxy (CONNECT);
+  #   - UDP/TCP DNS to Docker's embedded resolver for the proxy hostname.
+  #
+  # AppArmor network rules cannot constrain addresses or ports. The worker is
+  # attached only to an internal Docker network; the egress proxy is the sole
+  # path to the target and validates the signed per-execution grant.
+  # ------------------------------------------------------------------
+  network inet stream,
+  network inet dgram,
+  network inet6 stream,
+  network inet6 dgram,
+
+  # ------------------------------------------------------------------
+  # Application code
+  #
+  # The runtime image contains /app/package.json, the compiled worker under
+  # /app/dist-worker and the single runtime dependency /app/node_modules/zod.
+  # The application tree is read-only and is never executable.
+  # ------------------------------------------------------------------
+  /app/ r,
+  /app/** r,
+  deny /app/** wklx,
+
+  # ------------------------------------------------------------------
+  # Node.js runtime and shared libraries
+  #
+  # /usr/local/bin/node is the pinned Node 22 binary. musl, libstdc++ and
+  # libgcc are the only shared libraries reported by ldd for that binary.
+  # /dev/init is the Docker --init helper (tini) injected by the runtime.
+  #
+  # ix keeps execution inside this profile. No px/Px/cx/Cx/ux/Ux transition is
+  # permitted; there is no profile or unconfined escape.
+  # ------------------------------------------------------------------
+  /usr/local/bin/node rix,
+  /dev/init rix,
+  /lib/ld-musl-*.so.1 mr,
+  /usr/lib/libstdc++.so.6* mr,
+  /usr/lib/libgcc_s.so.1* mr,
+
+  # ------------------------------------------------------------------
+  # TLS trust material
+  #
+  # Node/OpenSSL reads the Alpine CA bundle for certificate verification.
+  # There is no private key or client certificate in the worker image.
+  # ------------------------------------------------------------------
+  /etc/ssl/openssl.cnf r,
+  /etc/ssl/certs/** r,
+  /etc/ssl/cert.pem r,
+
+  # ------------------------------------------------------------------
+  # Name service and DNS configuration
+  #
+  # Docker injects /etc/hosts, /etc/resolv.conf and /etc/hostname. The worker
+  # reads hosts/resolv.conf/nsswitch.conf when it resolves the egress proxy.
+  # The /etc/ld-musl-*.path and netsvc/svc files are optional musl probes; they
+  # are allowed by exact path so a denied probe cannot change resolver
+  # behaviour. /etc/hostname is deliberately not allowed (see the probe in the
+  # README).
+  # ------------------------------------------------------------------
+  /etc/hosts r,
+  /etc/resolv.conf r,
+  /etc/nsswitch.conf r,
+  /etc/passwd r,
+  /etc/group r,
+  /etc/ld-musl-*.path r,
+  /etc/netsvc.conf r,
+  /etc/svc.conf r,
+
+  # ------------------------------------------------------------------
+  # Process and cgroup information read by Node 22 at startup
+  #
+  # These are the exact files observed in the worker trace. They expose only
+  # the worker's own process metadata and container memory limits. AppArmor
+  # resolves /proc/self to /proc/<pid>, so both spellings are listed.
+  # ------------------------------------------------------------------
+  /proc/self/auxv r,
+  /proc/self/cgroup r,
+  /proc/self/exe r,
+  /proc/*/auxv r,
+  /proc/*/cgroup r,
+  /proc/*/exe r,
+  /proc/cpuinfo r,
+  /proc/meminfo r,
+  /proc/version_signature r,
+  /sys/fs/cgroup/memory.max r,
+  /sys/fs/cgroup/memory.high r,
+
+  # ------------------------------------------------------------------
+  # Character devices
+  #
+  # Node opens /dev/null for its standard streams fallback and the kernel
+  # random devices for cryptographic randomness. No other device is needed.
+  # ------------------------------------------------------------------
+  /dev/null rw,
+  /dev/urandom r,
+  /dev/random r,
+
+  # ------------------------------------------------------------------
+  # Explicit denials for sensitive host and container paths
+  #
+  # These are default-denied anyway because the profile has no matching allow
+  # rule. The explicit deny rules document intent, keep the deny effective if a
+  # future rule broadens a parent directory, and make audit records obvious.
+  # ------------------------------------------------------------------
+  deny /root/** rwklx,
+  deny /home/** rwklx,
+  deny /etc/shadow rwklx,
+  deny /etc/shadow- rwklx,
+  deny /etc/gshadow rwklx,
+  deny /etc/gshadow- rwklx,
+  deny /etc/sudoers rwklx,
+  deny /etc/sudoers.d/** rwklx,
+  deny /etc/ssh/** rwklx,
+  deny /etc/docker/** rwklx,
+  deny /etc/containerd/** rwklx,
+  deny /etc/kubernetes/** rwklx,
+  deny /run/docker.sock rwklx,
+  deny /var/run/docker.sock rwklx,
+  deny /run/containerd/** rwklx,
+  deny /var/lib/docker/** rwklx,
+  deny /var/lib/containerd/** rwklx,
+  deny /proc/sys/** rwklx,
+  deny /proc/kcore rwklx,
+  deny /proc/kallsyms rwklx,
+  deny /proc/keys rwklx,
+  deny /proc/key-users rwklx,
+  deny /proc/timer_list rwklx,
+  deny /proc/sched_debug rwklx,
+  deny /proc/*/mem rwklx,
+  deny /sys/kernel/** rwklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/** rwklx,
+  deny /sys/class/** rwklx,
+  deny /sys/block/** rwklx,
+  deny /sys/bus/** rwklx,
+  deny /sys/module/** rwklx,
+  deny /sys/power/** rwklx,
+  deny /sys/hypervisor/** rwklx,
+
+  # ------------------------------------------------------------------
+  # No shell, package manager or arbitrary program execution
+  #
+  # The only executable rules in this profile are /usr/local/bin/node and
+  # /dev/init. These explicit denies cover the common interpreter locations.
+  # ------------------------------------------------------------------
+  deny /bin/** x,
+  deny /sbin/** x,
+  deny /usr/bin/** x,
+  deny /usr/sbin/** x,
+  deny /usr/local/sbin/** x,
+  deny /usr/local/lib/node_modules/** x,
+
+  # ------------------------------------------------------------------
+  # Process and namespace administration
+  #
+  # The worker does not mount filesystems, trace processes or change its
+  # profile. Seccomp also denies these interfaces; AppArmor makes the intent
+  # explicit and covers environments where seccomp is not the only layer.
+  # ------------------------------------------------------------------
+  deny mount,
+  deny umount,
+  deny pivot_root,
+  deny ptrace,
+}

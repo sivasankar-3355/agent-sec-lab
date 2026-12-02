@@ -15,6 +15,7 @@ import type {
 } from "../protocols.js";
 import { parseSandboxResult, sandboxStepSchema } from "./contracts.js";
 import { mintEgressGrant, normalizeEgressHost } from "./egress-auth.js";
+import { loadAppArmorProfile, type LoadedAppArmorProfile } from "./apparmor-profile.js";
 import { loadSeccompProfile, type LoadedSeccompProfile } from "./seccomp-profile.js";
 import { redactSecrets } from "../tools/output.js";
 
@@ -65,6 +66,12 @@ export interface DockerSandboxProviderConfig {
    * path to the Docker CLI. It is never derived from a step or tool request.
    */
   seccompProfile: string;
+  /** Loaded AppArmor profile name passed to Docker. */
+  apparmorProfile: string;
+  /** Checked-in AppArmor profile artifact, validated at startup. */
+  apparmorProfileFile: string;
+  /** Require AppArmor enforcement on every worker. */
+  apparmorRequired: boolean;
 }
 
 export interface DockerRunSpec {
@@ -163,6 +170,23 @@ export function validateDockerSandboxConfig(config: DockerSandboxProviderConfig)
   ) {
     invalid("SANDBOX_SECCOMP_PROFILE");
   }
+  if (
+    typeof config.apparmorProfile !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(config.apparmorProfile)
+  ) {
+    invalid("SANDBOX_APPARMOR_PROFILE");
+  }
+  if (
+    typeof config.apparmorProfileFile !== "string" ||
+    config.apparmorProfileFile.trim().length === 0 ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000\r\n]/.test(config.apparmorProfileFile)
+  ) {
+    invalid("SANDBOX_APPARMOR_PROFILE_FILE");
+  }
+  if (typeof config.apparmorRequired !== "boolean") {
+    invalid("SANDBOX_APPARMOR_REQUIRED");
+  }
 }
 
 export function dockerSandboxConfigFrom(config: Config): DockerSandboxProviderConfig {
@@ -181,6 +205,9 @@ export function dockerSandboxConfigFrom(config: Config): DockerSandboxProviderCo
     orphanMaxAgeMs: config.SANDBOX_ORPHAN_MAX_AGE_MS,
     binPath: config.SANDBOX_DOCKER_BIN,
     seccompProfile: config.SANDBOX_SECCOMP_PROFILE,
+    apparmorProfile: config.SANDBOX_APPARMOR_PROFILE,
+    apparmorProfileFile: config.SANDBOX_APPARMOR_PROFILE_FILE,
+    apparmorRequired: config.SANDBOX_APPARMOR_REQUIRED,
   };
 }
 
@@ -360,8 +387,12 @@ export class DockerSandboxProvider implements SandboxProvider {
   private imageCheck: Promise<boolean> | undefined;
   private networkVerifiedAt: number | undefined;
   private networkCheck: Promise<boolean> | undefined;
+  private appArmorVerifiedAt: number | undefined;
+  private appArmorCheck: Promise<boolean> | undefined;
+  private appArmorWarningLogged = false;
   private orphanSweep: Promise<void> | undefined;
   private readonly seccomp: LoadedSeccompProfile;
+  private readonly appArmor: LoadedAppArmorProfile;
 
   constructor(
     private readonly config: DockerSandboxProviderConfig,
@@ -375,6 +406,19 @@ export class DockerSandboxProvider implements SandboxProvider {
     this.log?.info(
       { path: this.seccomp.path, sha256: this.seccomp.sha256 },
       "sandbox seccomp profile loaded",
+    );
+    // AppArmor is loaded into the host kernel by the operator. This validates
+    // the checked-in artifact and the trusted profile name; kernel support and
+    // enforce mode are proven by the probe before the first execution.
+    this.appArmor = loadAppArmorProfile(config.apparmorProfileFile, config.apparmorProfile);
+    this.log?.info(
+      {
+        path: this.appArmor.path,
+        sha256: this.appArmor.sha256,
+        profile: this.appArmor.name,
+        required: config.apparmorRequired,
+      },
+      "sandbox AppArmor profile loaded",
     );
   }
 
@@ -397,6 +441,12 @@ export class DockerSandboxProvider implements SandboxProvider {
     // worker direct egress, bypassing the proxy. Fail closed instead.
     if (!(await this.ensureIsolatedNetwork())) {
       return { kind: "worker_error", reason: "sandbox worker network is not isolated" };
+    }
+    if (!(await this.ensureAppArmor())) {
+      return {
+        kind: "worker_error",
+        reason: "sandbox AppArmor enforcement is not available",
+      };
     }
     if (options.signal?.aborted) throw new CancelledError("sandbox execution was cancelled");
 
@@ -540,6 +590,9 @@ export class DockerSandboxProvider implements SandboxProvider {
       // with Docker Desktop's VM-based daemon as well as a local daemon.
       "--security-opt",
       `seccomp=${this.seccomp.path}`,
+      ...(this.config.apparmorRequired
+        ? ["--security-opt", `apparmor=${this.appArmor.name}`]
+        : []),
       "--pids-limit",
       String(this.config.pidsLimit),
       "--memory",
@@ -601,6 +654,163 @@ export class DockerSandboxProvider implements SandboxProvider {
       this.networkCheck = undefined;
     });
     return this.networkCheck;
+  }
+
+  /**
+   * AppArmor is enforced only when the host kernel supports it, the profile is
+   * loaded, and the profile is in enforce (not complain) mode. The probe
+   * starts the real worker image under the real profile and requires a read of
+   * /etc/hostname to fail with EACCES. A host without AppArmor (including
+   * Docker Desktop's LinuxKit VM) or a complain-mode profile lets the read
+   * succeed, so the probe fails closed.
+   */
+  private async ensureAppArmor(): Promise<boolean> {
+    if (!this.config.apparmorRequired) {
+      if (!this.appArmorWarningLogged) {
+        this.appArmorWarningLogged = true;
+        this.log?.warn(
+          { profile: this.appArmor.name },
+          "sandbox AppArmor is explicitly disabled; worker containers will not receive an AppArmor profile",
+        );
+      }
+      return true;
+    }
+    if (
+      this.appArmorVerifiedAt !== undefined &&
+      Date.now() - this.appArmorVerifiedAt < IMAGE_CHECK_TTL_MS
+    ) {
+      return true;
+    }
+    this.appArmorCheck ??= this.checkAppArmor().finally(() => {
+      this.appArmorCheck = undefined;
+    });
+    return this.appArmorCheck;
+  }
+
+  private async checkAppArmor(): Promise<boolean> {
+    let info: DockerRunResult;
+    try {
+      info = await this.runner.run({
+        args: ["info", "--format", "{{json .SecurityOptions}}"],
+        stdin: "",
+        env: {},
+        timeoutMs: 5_000,
+        maxStdoutBytes: 4_096,
+        maxStderrBytes: 4_096,
+      });
+    } catch (error) {
+      this.log?.error({ err: error }, "docker is not available for AppArmor check");
+      return false;
+    }
+    if (info.code !== 0 || info.timedOut) {
+      this.log?.error(
+        { stderr: this.safeStderr(info.stderr) },
+        "sandbox AppArmor support check failed",
+      );
+      return false;
+    }
+
+    let securityOptions: unknown;
+    try {
+      securityOptions = JSON.parse(info.stdout.trim());
+    } catch {
+      this.log?.error("sandbox AppArmor support check returned invalid JSON");
+      return false;
+    }
+    const supported =
+      Array.isArray(securityOptions) &&
+      securityOptions.some(
+        (entry) => typeof entry === "string" && entry.startsWith("name=apparmor"),
+      );
+    if (!supported) {
+      this.log?.error(
+        { securityOptions, profile: this.appArmor.name },
+        "sandbox AppArmor is not supported by the Docker host",
+      );
+      return false;
+    }
+
+    const name = `${CONTAINER_NAME_PREFIX}probe-${randomUUID()}`;
+    // The script exits 0 only when Node starts under the profile and AppArmor
+    // denies /etc/hostname with EACCES. A complain-mode profile or missing
+    // enforcement reads the file and exits 3.
+    const probeScript =
+      'const fs=require("fs");try{fs.readFileSync("/etc/hostname");process.exit(3)}catch(e){process.exit(e.code==="EACCES"?0:4)}';
+    let probe: DockerRunResult;
+    try {
+      probe = await this.runner.run({
+        args: [
+          "run",
+          "--name",
+          name,
+          "--label",
+          "agentslab.sandbox=true",
+          "--label",
+          "agentslab.probe=apparmor",
+          "--network",
+          "none",
+          "--pull",
+          "never",
+          "--log-driver",
+          "none",
+          "--read-only",
+          "--init",
+          "--ipc",
+          "none",
+          "--user",
+          "10001:10001",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges:true",
+          "--security-opt",
+          `seccomp=${this.seccomp.path}`,
+          "--security-opt",
+          `apparmor=${this.appArmor.name}`,
+          "--pids-limit",
+          "32",
+          "--memory",
+          "96m",
+          "--memory-swap",
+          "96m",
+          "--cpus",
+          "0.1",
+          "--ulimit",
+          "nofile=64:64",
+          "--entrypoint",
+          "/usr/local/bin/node",
+          this.config.image,
+          "-e",
+          probeScript,
+        ],
+        stdin: "",
+        env: {},
+        timeoutMs: 10_000,
+        maxStdoutBytes: 4_096,
+        maxStderrBytes: 4_096,
+      });
+    } catch (error) {
+      this.log?.error({ err: error, profile: this.appArmor.name }, "sandbox AppArmor probe failed");
+      return false;
+    } finally {
+      await this.removeContainer(name);
+    }
+
+    if (probe.code === 0 && !probe.timedOut && !probe.cancelled) {
+      this.appArmorVerifiedAt = Date.now();
+      this.log?.info({ profile: this.appArmor.name }, "sandbox AppArmor enforcement verified");
+      return true;
+    }
+    this.log?.error(
+      {
+        profile: this.appArmor.name,
+        code: probe.code,
+        timedOut: probe.timedOut,
+        stderr: this.safeStderr(probe.stderr),
+      },
+      "sandbox AppArmor is not enforcing the worker profile",
+    );
+    return false;
   }
 
   /**

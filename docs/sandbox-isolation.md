@@ -51,6 +51,7 @@ worker request body.
 | No Linux capabilities | Provider `--cap-drop ALL`; compose `cap_drop: [ALL]` | Removes `NET_RAW`, `CHOWN`, etc. |
 | No privilege escalation | `--security-opt no-new-privileges:true` | setuid binaries cannot elevate. |
 | Worker-specific seccomp | Provider `--security-opt seccomp=<trusted path>`; profile loaded/validated at startup | Default-deny syscall filter derived from the Docker 28.4.0 Moby baseline; see [sandbox/http-worker/seccomp/README.md](../sandbox/http-worker/seccomp/README.md). |
+| Worker-specific AppArmor | Provider `--security-opt apparmor=http-snapshot-worker`; profile loaded on the host and probed before execution | Path/exec/capability/network-family confinement; see [sandbox/http-worker/apparmor/README.md](../sandbox/http-worker/apparmor/README.md). |
 | No TTY | Provider uses `--interactive`, never `-t` | Keeps stdout/stderr framing separate and avoids terminal injection. |
 | PID limit | `--pids-limit 64` | Limits fork bombs and runaway child processes. |
 | Memory limit + no swap | `--memory 128m --memory-swap 128m` | Bounds worker memory; swap is disabled. |
@@ -67,8 +68,16 @@ worker request body.
 The worker image contains only the compiled worker, `zod` and the Node runtime.
 The worker has no code path that spawns processes or a shell. The Alpine base
 includes BusyBox, but the worker never invokes it; read-only root, non-root,
-`--cap-drop ALL` and `no-new-privileges` constrain the image. `ENTRYPOINT` is a
-fixed `node` invocation.
+`--cap-drop ALL`, `no-new-privileges`, the AppArmor deny rules and the seccomp
+profile constrain the image. `ENTRYPOINT` is a fixed `node` invocation.
+
+AppArmor is applied only when the operator has loaded
+`http-snapshot-worker` into the host kernel. The provider validates the
+checked-in profile, requires `name=apparmor` from `docker info`, and runs a
+negative probe that must receive `EACCES` on `/etc/hostname`. A host without
+AppArmor, an unloaded profile, or a complain-mode profile fails closed when
+`SANDBOX_APPARMOR_REQUIRED=true`. Docker Desktop on macOS cannot enforce
+AppArmor; see [the AppArmor README](../sandbox/http-worker/apparmor/README.md).
 
 ## 3. Network topology
 
@@ -206,12 +215,25 @@ export SANDBOX_EGRESS_AUTH_SECRET="$(openssl rand -hex 32)"
 # 3. Start the internal worker network and the proxy.
 docker compose -f deploy/compose.yaml up -d sandbox-egress-proxy
 
+# 3a. On a Linux host with AppArmor, load the worker profile first.
+sudo install -m 0644 \
+  sandbox/http-worker/apparmor/http-snapshot-worker \
+  /etc/apparmor.d/http-snapshot-worker
+sudo apparmor_parser -r -W /etc/apparmor.d/http-snapshot-worker
+sudo aa-status | grep http-snapshot-worker
+
 # 4. Configure the recon worker process (on the host).
 export SANDBOX_PROVIDER=docker
 export SANDBOX_DOCKER_IMAGE=agent-sec-lab/http-snapshot-worker:0.1.0
 export SANDBOX_DOCKER_NETWORK=agent-sec-lab-dev_sandbox-worker-net
 export SANDBOX_EGRESS_PROXY_URL=http://sandbox-egress-proxy:3128
 export SANDBOX_SECCOMP_PROFILE="$PWD/sandbox/http-worker/seccomp/worker-seccomp.json"
+export SANDBOX_APPARMOR_PROFILE=http-snapshot-worker
+export SANDBOX_APPARMOR_PROFILE_FILE="$PWD/sandbox/http-worker/apparmor/http-snapshot-worker"
+export SANDBOX_APPARMOR_REQUIRED=true
+# Docker Desktop on macOS: AppArmor is unavailable. For local development only,
+# set SANDBOX_APPARMOR_REQUIRED=false; the provider logs a warning. Production
+# rejects this value.
 # SANDBOX_EGRESS_AUTH_SECRET must be the same value as step 2.
 
 # 5. Start the recon worker in this shell (it declares the "worker" role).
@@ -254,12 +276,20 @@ provider are swept at startup based on `SANDBOX_ORPHAN_MAX_AGE_MS`.
   filters response headers and never returns the body.
 - **Seccomp is one layer, not destination policy.** The worker profile denies
   unused syscall families and restricts `socket` domains, but it cannot inspect
-  paths or connect addresses. `--cap-drop ALL`, the read-only root, the internal
-  network and the signed egress proxy remain separate controls. See
-  [the seccomp README](../sandbox/http-worker/seccomp/README.md) for the exact
-  removals, tini/musl exceptions and limitations.
+  paths or connect addresses. `--cap-drop ALL`, the read-only root, AppArmor,
+  the internal network and the signed egress proxy remain separate controls.
+  See [the seccomp README](../sandbox/http-worker/seccomp/README.md) for the
+  exact removals, tini/musl exceptions and limitations.
+- **AppArmor is path-based, not destination- or content-aware.** It restricts
+  files, executables, capabilities and socket families, but not IP addresses,
+  ports or TLS payloads. It also requires the profile to be loaded on the host
+  kernel by an operator. Docker Desktop on macOS cannot enforce it
+  (`CONFIG_SECURITY_APPARMOR` is unset) and Docker silently ignores the option;
+  the provider's `docker info` check and negative probe fail closed instead.
+  See [the AppArmor README](../sandbox/http-worker/apparmor/README.md).
 - **The worker profile is 64-bit amd64/arm64 only.** Other architectures need
-  their own reviewed profile and baseline.
+  their own reviewed profile and baseline. The AppArmor profile is
+  architecture-neutral in its paths but was live-tested on ARM64.
 - **Application-level pinning, not firewall-level.** The proxy connects only to
   signed IPs, but host firewall rules and Docker daemon hardening remain part of
   the deployment. A compromised Docker daemon or host defeats these controls.
@@ -299,9 +329,11 @@ docker inspect <container> \
   --format '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.NetworkMode}} {{.HostConfig.SecurityOpt}}'
 ```
 
-Expected: `false true [ALL] <project>_sandbox-worker-net [no-new-privileges:true seccomp=<inline JSON>]`.
-`Seccomp: 2` in `/proc/1/status` only proves a filter is active; check
-`HostConfig.SecurityOpt` for the worker-specific profile marker.
+Expected: `false true [ALL] <project>_sandbox-worker-net [no-new-privileges:true seccomp=<inline JSON> apparmor=http-snapshot-worker]`
+when AppArmor is required. `.AppArmorProfile` should also be
+`http-snapshot-worker`. `Seccomp: 2` in `/proc/1/status` only proves a filter is
+active; check `HostConfig.SecurityOpt` for the worker-specific seccomp marker
+and the AppArmor profile name.
 
 ## 10. Troubleshooting
 
@@ -316,3 +348,5 @@ Expected: `false true [ALL] <project>_sandbox-worker-net [no-new-privileges:true
 | Worker cannot resolve the proxy | Network attachment wrong | `docker inspect` worker `NetworkSettings.Networks` |
 | `EPERM`/`ENOSYS` in worker stderr | A syscall was denied by the worker profile or tini/libc needs one that was removed | Reproduce under `strace` in a separate diagnostic container; see the seccomp README troubleshooting section |
 | Provider startup fails with `sandbox seccomp profile invalid` | `SANDBOX_SECCOMP_PROFILE` missing/invalid/permissive | Run `node sandbox/http-worker/seccomp/generate.mjs --check`; fix the path/profile |
+| `sandbox AppArmor enforcement is not available` | Host lacks AppArmor (`docker info` has no `name=apparmor`), profile not loaded, or profile in complain mode | `docker info --format '{{json .SecurityOptions}}'`; `sudo aa-status \| grep http-snapshot-worker`; run the README probe; reload with `apparmor_parser -r -W` |
+| Provider startup fails with `sandbox AppArmor profile invalid` | `SANDBOX_APPARMOR_PROFILE_FILE` missing/invalid, name mismatch, complain flag, blanket rule | `make sandbox-apparmor-check`; compare with `sandbox/http-worker/apparmor/http-snapshot-worker`; load with `apparmor_parser -Q` |

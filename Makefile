@@ -1,4 +1,4 @@
-.PHONY: install build typecheck lint test dev start compose-up compose-down sandbox-images sandbox-seccomp-check
+.PHONY: install build typecheck lint test dev start compose-up compose-down sandbox-images sandbox-seccomp-check sandbox-apparmor-check
 
 install:
 	pnpm install
@@ -40,3 +40,9 @@ sandbox-images:
 sandbox-seccomp-check:
 	node sandbox/http-worker/seccomp/generate.mjs --check
 	pnpm exec vitest run tests/unit/seccomp-profile.test.ts
+
+# Validate the AppArmor profile text and its structural security invariants.
+# Kernel loading/enforcement is a host step documented in
+# sandbox/http-worker/apparmor/README.md.
+sandbox-apparmor-check:
+	pnpm exec vitest run tests/unit/apparmor-profile.test.ts tests/unit/docker-config.test.ts

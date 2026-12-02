@@ -34,6 +34,8 @@ const workerDockerfile = read("sandbox/http-worker/Dockerfile");
 const proxyDockerfile = read("sandbox/egress-proxy/Dockerfile");
 const compose = read("deploy/compose.yaml");
 const dockerignore = read(".dockerignore");
+const apparmorProfile = read("sandbox/http-worker/apparmor/http-snapshot-worker");
+const dockerProvider = read("src/security/sandbox/docker-provider.ts");
 
 describe("HTTP worker image", () => {
   it("uses a pinned, maintained Node 22 Alpine base in a multi-stage build", () => {
@@ -81,6 +83,29 @@ describe("HTTP worker image", () => {
     expect(workerDockerfile).not.toContain("seccomp=unconfined");
     expect(proxyDockerfile).not.toContain("seccomp=unconfined");
     expect(compose).not.toContain("seccomp=unconfined");
+  });
+
+  it("ships an enforce-mode AppArmor profile and never uses unconfined", () => {
+    const policy = apparmorProfile
+      .split("\n")
+      .map((line) => {
+        const index = line.indexOf("#");
+        return index < 0 ? line : line.slice(0, index);
+      })
+      .join("\n");
+    expect(policy).toContain("profile http-snapshot-worker flags=(attach_disconnected,mediate_deleted)");
+    expect(policy).not.toContain("flags=(complain");
+    expect(policy).not.toContain("unconfined");
+    expect(policy).toContain("deny capability,");
+    expect(policy).toContain("/usr/local/bin/node rix,");
+    expect(policy).toContain("deny /app/** wklx,");
+    expect(policy).toContain("deny /etc/shadow rwklx,");
+    expect(policy).not.toMatch(/^\s*(?:allow\s+)?file\s*,/m);
+    expect(policy).not.toMatch(/^\s*(?:allow\s+)?network\s*,/m);
+
+    expect(dockerProvider).toContain("apparmor=${this.appArmor.name}");
+    expect(dockerProvider).not.toContain("apparmor=unconfined");
+    expect(compose).not.toContain("apparmor=unconfined");
   });
 });
 

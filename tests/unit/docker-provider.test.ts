@@ -26,6 +26,9 @@ const SECRET = "d".repeat(40);
 const seccompProfile = fileURLToPath(
   new URL("../../sandbox/http-worker/seccomp/worker-seccomp.json", import.meta.url),
 );
+const apparmorProfileFile = fileURLToPath(
+  new URL("../../sandbox/http-worker/apparmor/http-snapshot-worker", import.meta.url),
+);
 
 const config: DockerSandboxProviderConfig = {
   image: "agent-sec-lab/http-snapshot-worker:test",
@@ -42,6 +45,9 @@ const config: DockerSandboxProviderConfig = {
   orphanMaxAgeMs: 900_000,
   binPath: "docker",
   seccompProfile,
+  apparmorProfile: "http-snapshot-worker",
+  apparmorProfileFile,
+  apparmorRequired: false,
 };
 
 function step(): HttpSnapshotStep {
@@ -125,6 +131,28 @@ function runSpecOf(runner: FakeRunner): DockerRunSpec {
   return spec;
 }
 
+function mainRunSpecOf(runner: FakeRunner): DockerRunSpec {
+  const specs = runner.specs.filter(
+    (entry) => entry.args[0] === "run" && !entry.args.includes("--entrypoint"),
+  );
+  const spec = specs[specs.length - 1];
+  if (spec === undefined) throw new Error("expected a worker docker run command");
+  return spec;
+}
+
+function appArmorHandler(runResult: DockerRunResult, probeResult: DockerRunResult = result()): Handler {
+  const fallback = dockerHandler(runResult);
+  return (spec) => {
+    if (spec.args[0] === "info") {
+      return result({
+        stdout: JSON.stringify(["name=apparmor", "name=seccomp,profile=builtin"]),
+      });
+    }
+    if (spec.args[0] === "run" && spec.args.includes("--entrypoint")) return probeResult;
+    return fallback(spec);
+  };
+}
+
 function cleanupSpecOf(runner: FakeRunner, name: string): DockerRunSpec | undefined {
   return runner.specs.find(
     (entry) => entry.args[0] === "rm" && entry.args[1] === "-f" && entry.args.includes(name),
@@ -187,6 +215,9 @@ describe("DockerSandboxProvider", () => {
     expect(spec.args).not.toContain("--network=host");
     expect(spec.args.join(" ")).not.toContain("docker.sock");
     expect(spec.args.join(" ")).not.toContain("-v");
+    // AppArmor is explicitly disabled in this unit configuration; the trusted
+    // profile name must never appear as apparmor=unconfined.
+    expect(spec.args.join(" ")).not.toContain("apparmor=");
     // The worker-specific profile is applied, not Docker's default and never
     // seccomp=unconfined. The path is absolute and comes from trusted config.
     expect(spec.args).toContain(`seccomp=${seccompProfile}`);
@@ -316,8 +347,92 @@ describe("DockerSandboxProvider", () => {
     }
   });
 
-  it("removes the container when the Docker runner throws", async () => {
+  it("applies the loaded AppArmor profile and proves enforce mode before execution", async () => {
+    const runner = new FakeRunner(appArmorHandler(result({ stdout: snapshotStdout() })));
+    const provider = new DockerSandboxProvider(
+      { ...config, apparmorRequired: true },
+      runner,
+    );
+
+    await expect(provider.run(step())).resolves.toMatchObject({ kind: "http_snapshot" });
+
+    const probe = runner.specs.find(
+      (entry) => entry.args[0] === "run" && entry.args.includes("--entrypoint"),
+    );
+    expect(probe?.args).toEqual(
+      expect.arrayContaining([
+        "--security-opt",
+        "apparmor=http-snapshot-worker",
+        "--security-opt",
+        `seccomp=${seccompProfile}`,
+        "--security-opt",
+        "no-new-privileges:true",
+        "--network",
+        "none",
+        "--read-only",
+        "--init",
+        "--cap-drop",
+        "ALL",
+        "--entrypoint",
+        "/usr/local/bin/node",
+      ]),
+    );
+    expect(probe?.args.join(" ")).not.toContain("apparmor=unconfined");
+    expect(probe?.args.join(" ")).toContain('"/etc/hostname"');
+
+    const main = mainRunSpecOf(runner);
+    expect(main.args).toEqual(
+      expect.arrayContaining([
+        "--security-opt",
+        "no-new-privileges:true",
+        "--security-opt",
+        `seccomp=${seccompProfile}`,
+        "--security-opt",
+        "apparmor=http-snapshot-worker",
+      ]),
+    );
+    expect(main.args.join(" ")).not.toContain("apparmor=unconfined");
+    // The probe container is cleaned up as well as the worker container.
+    const probeName = argAfter(probe!.args, "--name")!;
+    expect(cleanupSpecOf(runner, probeName)).toBeDefined();
+    expect(cleanupSpecOf(runner, argAfter(main.args, "--name")!)).toBeDefined();
+  });
+
+  it("fails closed when the host does not support AppArmor", async () => {
     const runner = new FakeRunner((spec) => {
+      if (spec.args[0] === "info") {
+        return result({ stdout: JSON.stringify(["name=seccomp,profile=builtin"]) });
+      }
+      return dockerHandler(result({ stdout: snapshotStdout() }))(spec);
+    });
+    const provider = new DockerSandboxProvider({ ...config, apparmorRequired: true }, runner);
+
+    await expect(provider.run(step())).resolves.toEqual({
+      kind: "worker_error",
+      reason: "sandbox AppArmor enforcement is not available",
+    });
+    expect(runner.specs.some((entry) => entry.args[0] === "run")).toBe(false);
+  });
+
+  it("fails closed when the profile is loaded but not enforcing", async () => {
+    const runner = new FakeRunner(
+      appArmorHandler(result({ stdout: snapshotStdout() }), result({ code: 3 })),
+    );
+    const provider = new DockerSandboxProvider({ ...config, apparmorRequired: true }, runner);
+
+    await expect(provider.run(step())).resolves.toEqual({
+      kind: "worker_error",
+      reason: "sandbox AppArmor enforcement is not available",
+    });
+    const probe = runner.specs.find(
+      (entry) => entry.args[0] === "run" && entry.args.includes("--entrypoint"),
+    );
+    expect(probe).toBeDefined();
+    expect(runner.specs.some((entry) => entry.args[0] === "run" && !entry.args.includes("--entrypoint"))).toBe(false);
+    expect(cleanupSpecOf(runner, argAfter(probe!.args, "--name")!)).toBeDefined();
+  });
+
+  it("removes the container when the Docker runner throws", async () => {    const runner = new FakeRunner((spec) => {
       if (spec.args[0] === "run") throw new Error("docker daemon unavailable");
       if (spec.args[0] === "image") return result({ stdout: "sha256:abc" });
       if (spec.args[0] === "network") return result({ stdout: "true" });
@@ -446,6 +561,10 @@ describe("DockerSandboxProvider", () => {
       { maxStdoutBytes: 10 },
       { binPath: "" },
       { seccompProfile: "" },
+      { apparmorProfile: "../escape" },
+      { apparmorProfile: "" },
+      { apparmorProfileFile: "" },
+      { apparmorRequired: "yes" as unknown as boolean },
     ]) {
       expect(() => new DockerSandboxProvider({ ...config, ...override }, new FakeRunner(dockerHandler(result())))).toThrow(
         NotConfiguredError,
@@ -483,6 +602,60 @@ describe("DockerSandboxProvider", () => {
       ).toThrow(/defaultAction/);
 
       // None of the failures may start a container.
+      expect(runner.specs).toHaveLength(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when the AppArmor profile is missing or invalid", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentslab-apparmor-profile-"));
+    try {
+      const runner = new FakeRunner(dockerHandler(result({ stdout: snapshotStdout() })));
+      expect(
+        () =>
+          new DockerSandboxProvider(
+            { ...config, apparmorProfileFile: join(root, "missing") },
+            runner,
+          ),
+      ).toThrow(NotConfiguredError);
+
+      const complain = join(root, "complain");
+      await writeFile(
+        complain,
+        [
+          "#include <tunables/global>",
+          "profile http-snapshot-worker flags=(attach_disconnected,mediate_deleted,complain) {",
+          "  deny capability,",
+          "  /app/ r,",
+          "  /app/** r,",
+          "  /usr/local/bin/node rix,",
+          "  /etc/ssl/certs/** r,",
+          "  network inet stream,",
+          "}",
+        ].join("\n"),
+      );
+      expect(
+        () =>
+          new DockerSandboxProvider(
+            { ...config, apparmorProfileFile: complain },
+            runner,
+          ),
+      ).toThrow(/complain/);
+
+      const mismatch = join(root, "mismatch");
+      await writeFile(
+        mismatch,
+        "profile not-the-worker flags=(attach_disconnected,mediate_deleted) {\n}\n",
+      );
+      expect(
+        () =>
+          new DockerSandboxProvider(
+            { ...config, apparmorProfileFile: mismatch },
+            runner,
+          ),
+      ).toThrow(/does not match/);
+
       expect(runner.specs).toHaveLength(0);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -635,6 +808,8 @@ describe("Docker sandbox configuration wiring", () => {
     SANDBOX_EGRESS_PROXY_URL: "http://sandbox-egress-proxy:3128",
     SANDBOX_EGRESS_AUTH_SECRET: SECRET,
     SANDBOX_SECCOMP_PROFILE: seccompProfile,
+    SANDBOX_APPARMOR_PROFILE_FILE: apparmorProfileFile,
+    SANDBOX_APPARMOR_REQUIRED: "false",
   };
   const log = createLogger("error");
 
@@ -643,6 +818,9 @@ describe("Docker sandbox configuration wiring", () => {
     expect(config.SANDBOX_PROVIDER).toBe("docker");
     expect(dockerSandboxConfigFrom(config).image).toBe(env.SANDBOX_DOCKER_IMAGE);
     expect(dockerSandboxConfigFrom(config).seccompProfile).toBe(seccompProfile);
+    expect(dockerSandboxConfigFrom(config).apparmorProfile).toBe("http-snapshot-worker");
+    expect(dockerSandboxConfigFrom(config).apparmorProfileFile).toBe(apparmorProfileFile);
+    expect(dockerSandboxConfigFrom(config).apparmorRequired).toBe(false);
     const providers = buildSecurityProviders(config, log, "worker", env);
     expect(providers.sandbox).toBeInstanceOf(DockerSandboxProvider);
   });
@@ -665,6 +843,23 @@ describe("Docker sandbox configuration wiring", () => {
 
   it("rejects the removed local-execution mode", () => {
     expect(() => loadConfig({ SANDBOX_PROVIDER: "local" })).toThrow();
+  });
+
+  it("never allows AppArmor to be disabled in production", () => {
+    expect(() =>
+      loadConfig({
+        ...env,
+        NODE_ENV: "production",
+        SANDBOX_APPARMOR_REQUIRED: "false",
+      }),
+    ).toThrow(/SANDBOX_APPARMOR_REQUIRED/);
+    expect(
+      loadConfig({
+        ...env,
+        NODE_ENV: "production",
+        SANDBOX_APPARMOR_REQUIRED: "true",
+      }).SANDBOX_APPARMOR_REQUIRED,
+    ).toBe(true);
   });
 
   it("keeps the fail-closed provider when Docker is not selected", () => {

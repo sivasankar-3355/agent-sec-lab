@@ -309,9 +309,11 @@ Integration points (where roadmaps plug in, decided by security engineering, not
 
 - **AI Agent Security / Sandboxing / Linux / Container / K8s runtime**: `SandboxProvider`,
   `NetworkPolicyProvider` adapters → Docker worker + custom default-deny seccomp profile +
-  CONNECT-only egress proxy (Phase 7.4); every recon or agent step executes only inside the
-  sandbox. Summary in [sandbox-isolation.md](sandbox-isolation.md) and
-  [../sandbox/http-worker/seccomp/README.md](../sandbox/http-worker/seccomp/README.md).
+  worker-specific AppArmor profile + CONNECT-only egress proxy (Phase 7.4); every recon or
+  agent step executes only inside the sandbox. Summary in
+  [sandbox-isolation.md](sandbox-isolation.md),
+  [../sandbox/http-worker/seccomp/README.md](../sandbox/http-worker/seccomp/README.md) and
+  [../sandbox/http-worker/apparmor/README.md](../sandbox/http-worker/apparmor/README.md).
 - **Agent-to-agent transport security**: separate from external API auth. mutual auth/TLS
   between agent endpoints is an `AuthTokenProvider`/mTLS adapter on the A2A layer; the app
   treats agent links as untrusted until a control is wired (no open-internal-network

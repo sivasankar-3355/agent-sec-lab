@@ -12,6 +12,12 @@ snapshot, and writes one JSON result to stdout.
 sandbox/http-worker/
 ├── Dockerfile
 ├── README.md
+├── apparmor/
+│   ├── http-snapshot-worker   # enforce-mode profile
+│   └── README.md
+├── seccomp/
+│   ├── worker-seccomp.json
+│   └── README.md
 ├── tsconfig.json
 ├── tsconfig.build.json
 └── src/
@@ -42,6 +48,8 @@ Typecheck: `pnpm typecheck` (includes this worker) or
 `tsc -p sandbox/http-worker/tsconfig.json`.
 
 Tests: `pnpm exec vitest run tests/unit/http-worker.test.ts`.
+
+AppArmor profile tests: `make sandbox-apparmor-check`.
 
 ## Process protocol
 
@@ -191,7 +199,8 @@ exceeded.
 - Runs as uid/gid `10001`, no shell-based entrypoint.
 - The provider adds `--read-only`, `--cap-drop ALL`,
   `--security-opt no-new-privileges:true`,
-  `--security-opt seccomp=<trusted worker profile>`, memory/CPU/PID limits,
+  `--security-opt seccomp=<trusted worker profile>`,
+  `--security-opt apparmor=http-snapshot-worker`, memory/CPU/PID limits,
   `--ipc none`, no volumes, no Docker socket and `--pull never`.
 - One-shot: no `HEALTHCHECK`; the provider enforces the deadline and removes
   the container.
@@ -210,6 +219,30 @@ passed to Docker as `--security-opt seccomp=<absolute path>`. It is not baked
 into this image. See
 [seccomp/README.md](seccomp/README.md) for the baseline, removals, tini/musl
 exceptions, live test procedure and limitations.
+
+## AppArmor
+
+When the host kernel supports AppArmor, the provider also applies the
+worker-specific profile `http-snapshot-worker`:
+
+```text
+--security-opt apparmor=http-snapshot-worker
+```
+
+The profile is loaded into the host kernel by the operator with
+`apparmor_parser`; the provider validates the checked-in artifact, checks that
+Docker reports `name=apparmor`, and starts a probe that must receive `EACCES`
+when reading `/etc/hostname`. This distinguishes enforce mode from complain
+mode and from a host without AppArmor. The profile grants read-only access to
+`/app`, Node and its libraries, the CA bundle, DNS files and the exact `/proc`
+and cgroup files Node reads; it denies writes, `/tmp`, shells, other
+executables, capabilities, mount/ptrace and sensitive host paths.
+
+Docker Desktop on macOS cannot enforce AppArmor (its LinuxKit kernel has
+`CONFIG_SECURITY_APPARMOR` unset and Docker silently ignores the option), so the
+provider fails closed there when `SANDBOX_APPARMOR_REQUIRED=true`. See
+[apparmor/README.md](apparmor/README.md) for loading, enforcement, Ubuntu
+testing, Docker Desktop evidence and limitations.
 
 ## Security limitations
 

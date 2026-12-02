@@ -46,6 +46,25 @@ const envSchema = z.object({
     .trim()
     .min(1)
     .default("sandbox/http-worker/seccomp/worker-seccomp.json"),
+  // Loaded AppArmor profile name passed to Docker. It must match the profile
+  // declaration in SANDBOX_APPARMOR_PROFILE_FILE. Never a path or LLM input.
+  SANDBOX_APPARMOR_PROFILE: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)
+    .default("http-snapshot-worker"),
+  // Checked-in AppArmor profile artifact, validated at provider startup.
+  SANDBOX_APPARMOR_PROFILE_FILE: z
+    .string()
+    .trim()
+    .min(1)
+    .default("sandbox/http-worker/apparmor/http-snapshot-worker"),
+  // Enforce AppArmor on every worker. Disabling it is development-only and is
+  // rejected when NODE_ENV=production.
+  SANDBOX_APPARMOR_REQUIRED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((value) => value === "true"),
   // Egress proxy the worker is told to use. The worker also requires a signed grant.
   SANDBOX_EGRESS_PROXY_URL: z.string().trim().default(""),
   // Shared HMAC secret with the egress proxy (minimum 32 bytes).
@@ -100,6 +119,16 @@ const envSchema = z.object({
   AGENT_MAX_CONCURRENT_TASKS: z.coerce.number().int().positive().max(64).default(8),
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).default(30_000),
   MEMORY_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).default(30_000),
+}).superRefine((value, ctx) => {
+  // AppArmor is a required production control. A development machine without
+  // AppArmor support may opt out explicitly, but a production process may not.
+  if (value.NODE_ENV === "production" && value.SANDBOX_APPARMOR_REQUIRED === false) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["SANDBOX_APPARMOR_REQUIRED"],
+      message: "must be true when NODE_ENV=production",
+    });
+  }
 });
 
 export type Config = z.output<typeof envSchema>;

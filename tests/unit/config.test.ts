@@ -13,6 +13,8 @@ describe("loadConfig", () => {
     expect(config.CIRCUIT_FAILURE_THRESHOLD).toBe(3);
     expect(config.CIRCUIT_HALF_OPEN_MAX_CALLS).toBe(1);
     expect(config.MEMORY_TIMEOUT_MS).toBe(30_000);
+    expect(config.SANDBOX_APPARMOR_PROFILE).toBe("http-snapshot-worker");
+    expect(config.SANDBOX_APPARMOR_REQUIRED).toBe(true);
     expect(config.PROCESS_ROLE).toBeUndefined();
   });
 
@@ -28,5 +30,11 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ LOG_LEVEL: "loud" })).toThrow(/invalid environment configuration/);
     expect(() => loadConfig({ CIRCUIT_FAILURE_THRESHOLD: "0" })).toThrow(/invalid environment configuration/);
     expect(() => loadConfig({ PROCESS_ROLE: "root" })).toThrow(/invalid environment configuration/);
+    expect(() => loadConfig({ SANDBOX_APPARMOR_REQUIRED: "yes" })).toThrow(
+      /invalid environment configuration/,
+    );
+    expect(() => loadConfig({ SANDBOX_APPARMOR_PROFILE: "../escape" })).toThrow(
+      /invalid environment configuration/,
+    );
   });
 });

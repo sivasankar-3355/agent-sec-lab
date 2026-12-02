@@ -11,9 +11,9 @@
 #   - no build tooling, package-manager cache or application secrets in the
 #     runtime stage; the worker never spawns processes or a shell.
 #
-# Runtime controls (read-only root, cap-drop, no-new-privileges, network,
-# memory/CPU/PID limits, one-shot lifecycle) are applied by the trusted
-# DockerSandboxProvider; see src/security/sandbox/docker-provider.ts.
+# Runtime controls (read-only root, cap-drop, no-new-privileges, seccomp,
+# AppArmor, network, memory/CPU/PID limits, one-shot lifecycle) are applied by
+# the trusted DockerSandboxProvider; see src/security/sandbox/docker-provider.ts.
 #
 # Update process: bump NODE_IMAGE here and in sandbox/egress-proxy/Dockerfile,
 # run the tests, rebuild, then pin the digest:

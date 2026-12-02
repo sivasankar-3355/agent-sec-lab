@@ -9,6 +9,11 @@
 #
 # The worker is NOT a compose service: the trusted provider creates one
 # short-lived container per execution with `--network <project>_sandbox-worker-net`.
+# On a Linux host with AppArmor, load the worker profile before starting the
+# provider:
+#   sudo apparmor_parser -r -W sandbox/http-worker/apparmor/http-snapshot-worker
+# Docker Desktop on macOS cannot enforce AppArmor; see
+# sandbox/http-worker/apparmor/README.md.
 # The provider process must therefore be able to reach the Docker Engine (for
 # example by running on the host, or in a trusted container with
 # /var/run/docker.sock). The Docker socket must never be mounted into a worker
